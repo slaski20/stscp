@@ -40,6 +40,8 @@ enum CommandPalette {
         Command(title: "Open Terminal", keys: "⌥⌘T", action: .openTerminal, keywords: "shell ssh console"),
         Command(title: "Site Manager", keys: "⌘⇧S", action: .siteManager, keywords: "connect servers hosts"),
         Command(title: "Disconnect", keys: "⌘⇧D", action: .disconnect, keywords: "close connection"),
+        Command(title: "Right Panel: This Mac or Server", keys: "⌘⇧L", action: .toggleRightPanel,
+                keywords: "local folder two local panels copy between folders disk usb"),
         Command(title: "Focus Local Panel", keys: "⌘1", action: .focusLocal, keywords: "left"),
         Command(title: "Focus Remote Panel", keys: "⌘2", action: .focusRemote, keywords: "right"),
         Command(title: "New Tab", keys: "⌘T", action: .newTab, keywords: "open"),

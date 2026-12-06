@@ -7,6 +7,13 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- Two local folders: the right panel can show this computer instead of a server (⌘⇧L /
+  Ctrl+Shift+L, or This Mac / This Computer in the disconnected panel). F5/F6 and drag and drop
+  copy and move between the two folders through the transfer list, with the overwrite question,
+  SHA-256 checks and moves to the Trash; Compare & Sync compares the two folders.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

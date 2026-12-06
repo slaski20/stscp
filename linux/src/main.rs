@@ -17,6 +17,7 @@ mod duplicates;
 mod error_help;
 mod folder_sync;
 mod http;
+mod local_copy;
 mod journal;
 mod launchers;
 mod llm;
@@ -150,6 +151,7 @@ fn main() -> glib::ExitCode {
                 ("app.settings", &["<Ctrl>comma"]),
                 ("app.quit", &["<Ctrl>q"]),
                 ("win.view", &["F3"]),
+                ("win.toggle-right-panel", &["<Ctrl><Shift>l"]),
                 ("win.ai-preview", &["<Shift>F3"]),
                 ("win.copy", &["F5"]),
                 ("win.move", &["F6"]),

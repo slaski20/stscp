@@ -36,6 +36,8 @@ pub struct TransferTask {
     pub is_move: bool,
     /// A copy from the connected server to another one: the target's name.
     pub relay_to: Option<String>,
+    /// A copy between two local panels ("This Computer" on the right).
+    pub local: bool,
     state: RefCell<TransferState>,
     /// Shown after “Done”, e.g. “SHA-256 ✓” or “old version kept”.
     notes: RefCell<Vec<String>>,
@@ -49,6 +51,7 @@ impl TransferTask {
             name: name.into(),
             is_move,
             relay_to: None,
+            local: false,
             state: RefCell::new(TransferState::Queued),
             notes: RefCell::new(Vec::new()),
         }
@@ -501,6 +504,90 @@ impl TransferQueue {
         }));
     }
 
+    /// Copies between two local panels (see `local_copy`): folders are merged, existing files
+    /// replaced. A move within one file system is a rename; otherwise the source goes to the
+    /// Trash once the copy is verified. Local copies are not part of the server activity history.
+    pub fn enqueue_local_copy(
+        self: &Rc<Self>,
+        source: PathBuf,
+        destination: PathBuf,
+        is_directory: bool,
+        move_source: bool,
+        exclude: Vec<String>,
+        completion: impl Fn() + 'static,
+    ) -> Rc<TransferTask> {
+        let id = self.next_id.get() + 1;
+        self.next_id.set(id);
+        let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut task = TransferTask::new(id, Direction::Download, &name, move_source);
+        task.local = true;
+        let task = Rc::new(task);
+        self.tasks.borrow_mut().push(task.clone());
+        self.notify();
+        let handle = task.clone();
+        let total = if is_directory { None } else { local_file_size(&source) };
+        let queue = self.clone();
+        self.enqueue(Box::pin(async move {
+            task.set_state(TransferState::Running(None));
+            queue.notify();
+            if move_source {
+                let (from, to) = (source.clone(), destination.clone());
+                if blocking(move || crate::local_copy::rename_if_possible(&from, &to)).await {
+                    queue.finish(&task);
+                    completion();
+                    return;
+                }
+            }
+            let result = {
+                let (from, to) = (source.clone(), destination.clone());
+                blocking(move || crate::local_copy::copy(&from, &to, &exclude)).await
+            };
+            if let Err(error) = result {
+                task.set_state(TransferState::Failed(error));
+                queue.notify();
+                completion();
+                return;
+            }
+            if !is_directory && queue.verify.get() {
+                let (from, to) = (source.clone(), destination.clone());
+                let sums = blocking(move || {
+                    let sum = |path: &std::path::Path| {
+                        crate::sha256::file(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))
+                    };
+                    Ok::<_, String>((sum(&from)?, sum(&to)?))
+                })
+                .await;
+                match sums {
+                    Ok((a, b)) if a == b => task.add_note("SHA-256 ✓"),
+                    Ok(_) => {
+                        task.set_state(TransferState::Failed(MISMATCH.into()));
+                        queue.notify();
+                        completion();
+                        return;
+                    }
+                    Err(error) => {
+                        task.set_state(TransferState::Failed(format!("Copied, but the copy could not be verified: {error}")));
+                        queue.notify();
+                        completion();
+                        return;
+                    }
+                }
+            }
+            if move_source {
+                let verified = if is_directory {
+                    destination.is_dir()
+                } else {
+                    total.is_some() && local_file_size(&destination) == total
+                };
+                let (trash, from) = (queue.trash.clone(), source.clone());
+                remove_source(&task, verified, async move { trash(&from) }).await;
+            }
+            queue.finish(&task);
+            completion();
+        }));
+        handle
+    }
+
     /// Finished transfers, oldest first (at most `HISTORY_LIMIT`).
     pub fn history(&self) -> Vec<TransferRecord> {
         self.history.borrow().iter().cloned().collect()
@@ -670,6 +757,66 @@ mod tests {
             assert_eq!(in_flight.lock().unwrap().1, 2);
             assert!(queue.tasks().iter().all(|t| t.state() == TransferState::Completed));
         });
+    }
+
+    #[test]
+    fn local_copy_is_verified_and_a_move_trashes_the_source_only_after_the_copy() {
+        let root = std::env::temp_dir().join(format!("stscp-queue-local-{}", crate::site::new_id()));
+        let (left, right) = (root.join("left"), root.join("right"));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), "a").unwrap();
+        std::fs::write(left.join("b.txt"), "b").unwrap();
+        std::fs::write(right.join("b.txt"), "old").unwrap();
+        let trashed = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
+        let trash: TrashFn = {
+            let trashed = trashed.clone();
+            Rc::new(move |path| {
+                trashed.borrow_mut().push(path.to_path_buf());
+                std::fs::remove_file(path).map_err(|e| e.to_string())
+            })
+        };
+        run_local(async {
+            let queue = TransferQueue::new(2, trash);
+            queue.set_safety(false, true);
+            let finished = Rc::new(Cell::new(0));
+            let f = finished.clone();
+            queue.enqueue_local_copy(left.join("a.txt"), right.join("a.txt"), false, false, Vec::new(), move || f.set(f.get() + 1));
+            // The destination exists, so the move cannot be a rename: copy, verify, then trash.
+            let f = finished.clone();
+            queue.enqueue_local_copy(left.join("b.txt"), right.join("b.txt"), false, true, Vec::new(), move || f.set(f.get() + 1));
+            wait_until(|| finished.get() == 2).await;
+            let tasks = queue.tasks();
+            assert!(tasks.iter().all(|t| t.state() == TransferState::Completed && t.local));
+            assert!(tasks.iter().all(|t| t.notes() == vec!["SHA-256 ✓".to_string()]));
+            assert!(queue.history().is_empty());
+        });
+        assert_eq!(std::fs::read_to_string(right.join("a.txt")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(right.join("b.txt")).unwrap(), "b");
+        assert!(left.join("a.txt").exists());
+        assert_eq!(*trashed.borrow(), vec![left.join("b.txt")]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_move_onto_the_same_file_under_another_name_keeps_it() {
+        let root = std::env::temp_dir().join(format!("stscp-queue-same-{}", crate::site::new_id()));
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/a.txt"), "only copy").unwrap();
+        std::os::unix::fs::symlink(root.join("docs"), root.join("docs-link")).unwrap();
+        let trash: TrashFn = Rc::new(|path| std::fs::remove_file(path).map_err(|e| e.to_string()));
+        run_local(async {
+            let queue = TransferQueue::new(1, trash);
+            let done = Rc::new(Cell::new(false));
+            let d = done.clone();
+            queue.enqueue_local_copy(root.join("docs/a.txt"), root.join("docs-link/a.txt"), false, true, Vec::new(),
+                                     move || d.set(true));
+            wait_until(|| done.get()).await;
+            let state = queue.tasks()[0].state();
+            assert!(matches!(state, TransferState::Failed(ref m) if m.contains("already in this folder")), "{state:?}");
+        });
+        assert_eq!(std::fs::read_to_string(root.join("docs/a.txt")).unwrap(), "only copy");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

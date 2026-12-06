@@ -14,6 +14,13 @@ struct LocalPanelView: View {
     /// Opens the Permissions dialog for the selection (chmod).
     let onPermissions: () -> Void
     let onDropDownload: (RemoteDragPayload) -> Bool
+    /// "This Mac" in the right panel: the other panel is local too, so transfers are local copies.
+    var title = "Local"
+    var otherIsLocal = false
+    /// Rows dragged from the other local panel; nil when the other panel is a server.
+    var onDropLocal: (([LocalDragPayload.Entry]) -> Bool)?
+    /// Shows a server in this panel again (right panel in "This Mac" mode only).
+    var onShowServer: (() -> Void)?
 
     @State private var isDropTargeted = false
     @State private var pathFieldText = ""
@@ -32,7 +39,8 @@ struct LocalPanelView: View {
 
     var body: some View {
         DropTargetContainer(
-            acceptedTypes: [NSPasteboard.PasteboardType(UTType.stscpRemotePayload.identifier)],
+            acceptedTypes: [NSPasteboard.PasteboardType(UTType.stscpRemotePayload.identifier)]
+                + (onDropLocal != nil ? [NSPasteboard.PasteboardType(UTType.stscpLocalPayload.identifier)] : []),
             onEntered: { isDropTargeted = true },
             onExited: { isDropTargeted = false },
             onPerform: { pasteboard in handleDrop(pasteboard) }
@@ -61,6 +69,15 @@ struct LocalPanelView: View {
     }
 
     private func handleDrop(_ pasteboard: NSPasteboard) -> Bool {
+        if let onDropLocal,
+           let payload = InternalDrag.payload(LocalDragPayload.self, uti: .stscpLocalPayload, from: pasteboard) {
+            // Rows dropped back onto their own folder stay where they are.
+            let folder = model.currentURL.standardizedFileURL.path
+            let entries = payload.entries.filter {
+                URL(fileURLWithPath: $0.path).deletingLastPathComponent().standardizedFileURL.path != folder
+            }
+            return !entries.isEmpty && onDropLocal(entries)
+        }
         guard let payload = InternalDrag.payload(RemoteDragPayload.self, uti: .stscpRemotePayload, from: pasteboard),
               !payload.entries.isEmpty else { return false }
         return onDropDownload(payload)
@@ -72,7 +89,7 @@ struct LocalPanelView: View {
                 Image(systemName: "desktopcomputer")
                     .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
 
-                Text("Local")
+                Text(title)
                     .font(.headline)
 
                 TextField("Path", text: $pathFieldText, onCommit: navigateToTypedPath)
@@ -92,6 +109,16 @@ struct LocalPanelView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Refresh")
+
+                if let onShowServer {
+                    Button {
+                        onShowServer()
+                    } label: {
+                        Image(systemName: "server.rack")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Show a server in this panel again (⌘⇧L)")
+                }
             }
 
             HStack(spacing: 8) {
@@ -180,8 +207,8 @@ struct LocalPanelView: View {
         )
         .contextMenu {
             Button("Open") { open(item) }
-            Button("Copy to Remote") { transferSelection(move: false) }
-            Button("Move to Remote") { transferSelection(move: true) }
+            Button(otherIsLocal ? "Copy to Other Panel" : "Copy to Remote") { transferSelection(move: false) }
+            Button(otherIsLocal ? "Move to Other Panel" : "Move to Remote") { transferSelection(move: true) }
             Button("Reveal in Finder") { reveal(item) }
             Button("Copy Path") { copyPath(item) }
             if !item.isParentNavigation {

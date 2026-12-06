@@ -26,6 +26,8 @@ final class TransferTask: Identifiable, ObservableObject {
     @Published var state: TransferState = .queued
     /// A copy from the connected server to another one: the target's name.
     var relayTo: String?
+    /// A copy between two local panels ("This Mac" on the right).
+    var isLocal = false
     /// Shown after “Done”, e.g. “SHA-256 ✓” or “old version kept”.
     @Published var notes: [String] = []
 
@@ -252,6 +254,67 @@ final class TransferQueue: ObservableObject {
             }
             self.finish(task)
             if case .failed(let message) = task.state { completion(message) } else { completion(nil) }
+        }
+        return task
+    }
+
+    /// Copies between two local panels (see `LocalCopy`): folders are merged, existing files
+    /// replaced. A move within one volume is a rename; otherwise the source goes to the Trash once
+    /// the copy is verified. Local copies are not part of the server activity history.
+    @discardableResult
+    func enqueueLocalCopy(from source: URL, to destination: URL, isDirectory: Bool, moveSource: Bool = false,
+                          exclude: [String] = [], completion: @escaping () -> Void) -> TransferTask {
+        let task = TransferTask(direction: .download, name: source.lastPathComponent, isMove: moveSource)
+        task.isLocal = true
+        tasks.append(task)
+        let totalBytes = isDirectory ? nil : localFileSize(source)
+        enqueue { [task] in
+            task.state = .running(progress: nil)
+            if moveSource {
+                let renamed = await Task.detached { LocalCopy.renameIfPossible(from: source, to: destination) }.value
+                if renamed {
+                    self.finish(task)
+                    completion()
+                    return
+                }
+            }
+            do {
+                try await Task.detached { try LocalCopy.copy(from: source, to: destination, exclude: exclude) }.value
+            } catch {
+                task.state = .failed(Self.describe(error))
+                completion()
+                return
+            }
+            if !isDirectory, self.verifyTransfers {
+                do {
+                    let original = try await Self.localSHA256(source)
+                    let copy = try await Self.localSHA256(destination)
+                    guard original == copy else {
+                        task.state = .failed(Self.mismatch)
+                        completion()
+                        return
+                    }
+                    task.notes.append("SHA-256 ✓")
+                } catch {
+                    task.state = .failed("Copied, but the copy could not be verified: \(Self.describe(error))")
+                    completion()
+                    return
+                }
+            }
+            if moveSource {
+                let verified: Bool
+                if isDirectory {
+                    var isFolder: ObjCBool = false
+                    verified = FileManager.default.fileExists(atPath: destination.path, isDirectory: &isFolder) && isFolder.boolValue
+                } else {
+                    verified = totalBytes != nil && self.localFileSize(destination) == totalBytes
+                }
+                await self.removeSource(of: task, verified: verified) {
+                    try FileManager.default.trashItem(at: source, resultingItemURL: nil)
+                }
+            }
+            self.finish(task)
+            completion()
         }
         return task
     }

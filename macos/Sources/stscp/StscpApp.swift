@@ -68,6 +68,11 @@ struct StscpApp: App {
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
 
+                Button("Right Panel: This Mac or Server") {
+                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.toggleRightPanel)
+                }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+
                 Divider()
 
                 // Like a two-panel commander: F5 copies and F6 moves from the active panel to the other one.
@@ -211,9 +216,12 @@ extension StscpApp {
     }
 }
 
+/// `local` is the left panel, `remote` the right one (a server, or this Mac in "This Mac" mode).
 enum PanelSide: String, Hashable {
     case local
     case remote
+
+    var other: PanelSide { self == .local ? .remote : .local }
 }
 
 enum CommanderAction {
@@ -276,6 +284,8 @@ enum CommanderAction {
     /// Opens a commander in a new window tab (⌘T).
     case newTab
     case toggleFunctionBar
+    /// Shows this Mac in the right panel instead of a server, or a server again (⌘⇧L).
+    case toggleRightPanel
 }
 
 extension Notification.Name {

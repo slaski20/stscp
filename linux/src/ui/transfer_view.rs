@@ -92,6 +92,7 @@ impl TransferView {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let icon = gtk::Image::from_icon_name(match (task.relay_to.is_some(), task.direction) {
             (true, _) => "network-server-symbolic",
+            _ if task.local => "edit-copy-symbolic",
             (_, Direction::Upload) => "go-up-symbolic",
             (_, Direction::Download) => "go-down-symbolic",
         });

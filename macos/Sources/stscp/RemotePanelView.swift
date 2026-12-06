@@ -17,6 +17,8 @@ struct RemotePanelView: View {
     let onDropUpload: ([LocalDragPayload.Entry]) -> Void
     /// Explains a connection failure (the message shown in the placeholder).
     var onExplain: (String) -> Void = { _ in }
+    /// Shows this Mac in this panel instead of a server (⌘⇧L).
+    var onShowThisMac: () -> Void = {}
 
     @State private var isDropTargeted = false
     @State private var pathFieldText = ""
@@ -82,9 +84,12 @@ struct RemotePanelView: View {
             placeholder(
                 systemImage: "network.slash",
                 title: "Not connected",
-                message: "Open the Site Manager to connect to an SFTP server.",
+                message: "Open the Site Manager to connect to an SFTP server, or show a second folder of this Mac here.",
                 actionTitle: "Site Manager...",
-                action: onOpenSiteManager
+                action: onOpenSiteManager,
+                secondaryTitle: "This Mac",
+                secondaryAction: onShowThisMac,
+                secondaryHelp: "Show a folder of this Mac in this panel, to copy between two local folders (⌘⇧L)"
             )
         case .connecting:
             placeholder(systemImage: "network", title: "Connecting...", message: model.profile?.subtitle ?? "", actionTitle: nil, action: nil)
@@ -96,7 +101,8 @@ struct RemotePanelView: View {
                 actionTitle: "Site Manager...",
                 action: onOpenSiteManager,
                 secondaryTitle: "Explain",
-                secondaryAction: { onExplain(message) }
+                secondaryAction: { onExplain(message) },
+                secondaryHelp: "What went wrong and how to fix it"
             )
         case .connected:
             VStack(spacing: 0) {
@@ -108,7 +114,8 @@ struct RemotePanelView: View {
     }
 
     private func placeholder(systemImage: String, title: String, message: String, actionTitle: String?, action: (() -> Void)?,
-                             secondaryTitle: String? = nil, secondaryAction: (() -> Void)? = nil) -> some View {
+                             secondaryTitle: String? = nil, secondaryAction: (() -> Void)? = nil,
+                             secondaryHelp: String = "") -> some View {
         VStack(spacing: 12) {
             Spacer()
             Image(systemName: systemImage)
@@ -131,7 +138,7 @@ struct RemotePanelView: View {
                 if let secondaryTitle, let secondaryAction {
                     Button(secondaryTitle, action: secondaryAction)
                         .controlSize(.large)
-                        .help("What went wrong and how to fix it")
+                        .help(secondaryHelp)
                 }
             }
             Spacer()

@@ -27,7 +27,7 @@ use crate::remote_model::{RemoteFileItem, RemotePanelModel};
 use crate::remote_path;
 use crate::settings::Settings;
 use crate::site::SiteStore;
-use crate::ssh::{Direction, ItemKind, SshSession};
+use crate::ssh::{ItemKind, SshSession};
 use crate::batch_rename;
 use crate::remote_edit::EditedFile;
 use crate::transfer_queue::{trash_with_gio, TransferQueue, TransferState, TransferTask};
@@ -36,16 +36,34 @@ use crate::ui::panels::{LocalPanel, PanelHooks, RemotePanel};
 use crate::ui::transfer_view::TransferView;
 use crate::smart_search::SearchContext;
 use crate::ui::ai_preview::{self, PreviewFile};
-use crate::ui::folder_sync::SyncRun;
+use crate::ui::folder_sync::{SyncRun, SyncTarget};
 use crate::ui::quick_view::{QuickView, Target};
 use crate::ui::permissions as permissions_dialog;
 use crate::ui::{batch_rename as rename_window, command_bar, explain, folder_sync as sync_window, settings_window, site_manager, smart_search};
 use crate::util::name_list;
 
+/// `Local` is the left panel, `Remote` the right one (a server, or this computer in "This
+/// Computer" mode).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Side {
     Local,
     Remote,
+}
+
+impl Side {
+    fn other(self) -> Side {
+        match self {
+            Side::Local => Side::Remote,
+            Side::Remote => Side::Local,
+        }
+    }
+}
+
+/// What a panel shows: a local folder (the left panel, or the right one in "This Computer"
+/// mode) or the server.
+enum PanelKind {
+    Local(Rc<LocalPanel>),
+    Server,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -106,10 +124,12 @@ pub enum Action {
     SendToServers,
     /// Shows or hides the F3–F8 button bar.
     ToggleFunctionBar,
+    /// Shows this computer in the right panel instead of a server, or a server again (Ctrl+Shift+L).
+    ToggleRightPanel,
 }
 
 /// The window actions that run an `Action` on the tab in front.
-pub const ACTIONS: [(&str, Action); 32] = [
+pub const ACTIONS: [(&str, Action); 33] = [
     ("permissions", Action::ChangePermissions),
     ("compare-folders", Action::CompareFolders),
     ("edit", Action::EditFile),
@@ -142,9 +162,11 @@ pub const ACTIONS: [(&str, Action); 32] = [
     ("relay", Action::CopyToServer),
     ("send-many", Action::SendToServers),
     ("toggle-function-bar", Action::ToggleFunctionBar),
+    ("toggle-right-panel", Action::ToggleRightPanel),
 ];
 
-/// One upload or download, with whether its destination already exists.
+/// One upload, download or local copy, with whether its destination already exists.
+/// A local copy goes from `source` to `local_path` and has no `remote_path`.
 #[derive(Clone, Debug)]
 struct PlannedTransfer {
     name: String,
@@ -155,6 +177,7 @@ struct PlannedTransfer {
     exists: bool,
     /// Names skipped inside a folder (command bar only).
     exclude: Vec<String>,
+    source: Option<PathBuf>,
 }
 
 /// A local item to upload to an exact remote path.
@@ -174,12 +197,21 @@ struct DownloadCandidate {
     exclude: Vec<String>,
 }
 
-/// A batch of transfers waiting for overwrite confirmation, bound to the session it was checked against.
+/// Where a plan's transfers go.
+#[derive(Clone)]
+enum Route {
+    Upload(Arc<SshSession>),
+    Download(Arc<SshSession>),
+    /// Copies between two local panels, into the panel on this side.
+    Local(Side),
+}
+
+/// A batch of transfers waiting for overwrite confirmation, bound to the session it was checked
+/// against (or, for copies between two local panels, to the panel it copies into).
 #[derive(Clone)]
 struct TransferPlan {
-    direction: Direction,
+    route: Route,
     is_move: bool,
-    session: Arc<SshSession>,
     items: Vec<PlannedTransfer>,
     mismatched: Vec<String>,
 }
@@ -222,6 +254,10 @@ pub struct CommanderWindow {
     id: u64,
     local: Rc<LocalPanel>,
     remote: Rc<RemotePanel>,
+    /// The right panel in "This Computer" mode (Ctrl+Shift+L): a second local folder.
+    right_local: Rc<LocalPanel>,
+    right_is_local: Cell<bool>,
+    right_stack: gtk::Stack,
     queue: Rc<TransferQueue>,
     settings: Rc<Settings>,
     sites: Rc<RefCell<SiteStore>>,
@@ -246,6 +282,13 @@ pub struct CommanderWindow {
     /// Overwrite questions are asked one plan at a time; later plans wait here.
     asking_overwrite: Cell<bool>,
     pending_plans: RefCell<VecDeque<TransferPlan>>,
+}
+
+fn local_entries(items: Vec<crate::local_model::LocalFileItem>) -> Vec<LocalEntry> {
+    items
+        .into_iter()
+        .map(|i| LocalEntry { path: i.path.to_string_lossy().into_owned(), is_directory: i.is_directory })
+        .collect()
 }
 
 /// An icon button with a label that Settings > Window can show or hide.
@@ -296,6 +339,7 @@ impl CommanderWindow {
 
         let trash: crate::transfer_queue::TrashFn = Rc::new(trash_with_gio);
         let local_model = LocalPanelModel::new(glib::home_dir(), trash.clone());
+        let right_local_model = LocalPanelModel::new(glib::home_dir(), trash.clone());
         let remote_model = RemotePanelModel::new(Box::new(SshSession::new));
         let queue = TransferQueue::new(settings.get().parallel_transfers as usize, trash);
 
@@ -366,6 +410,7 @@ impl CommanderWindow {
         section.append(Some("New Tab"), Some("win.new-tab"));
         section.append(Some("New Window"), Some("app.new-window"));
         section.append(Some("All Commands…"), Some("win.palette"));
+        section.append(Some("Right Panel: This Computer or Server"), Some("win.toggle-right-panel"));
         menu.append_section(None, &section);
         let section = gio::Menu::new();
         section.append(Some("Compare & Sync Folders…"), Some("win.compare-folders"));
@@ -456,13 +501,12 @@ impl CommanderWindow {
                     let this = this.clone();
                     Box::new(move |items, is_move| {
                         if let Some(w) = this.borrow().as_ref() {
-                            w.upload_entries(
-                                items
-                                    .into_iter()
-                                    .map(|i| LocalEntry { path: i.path.to_string_lossy().into_owned(), is_directory: i.is_directory })
-                                    .collect(),
-                                is_move,
-                            );
+                            let entries = local_entries(items);
+                            if w.right_is_local.get() {
+                                w.copy_local_entries(entries, Side::Remote, is_move);
+                            } else {
+                                w.upload_entries(entries, is_move);
+                            }
                         }
                     })
                 },
@@ -482,7 +526,34 @@ impl CommanderWindow {
                     true
                 }
             },
+            "Local",
+            false,
         );
+        let right_local = LocalPanel::new(
+            right_local_model.clone(),
+            PanelHooks {
+                activate: Box::new(with(Box::new(|w| w.set_active(Side::Remote)))),
+                transfer: {
+                    let this = this.clone();
+                    Box::new(move |items, is_move| {
+                        if let Some(w) = this.borrow().as_ref() {
+                            w.copy_local_entries(local_entries(items), Side::Local, is_move);
+                        }
+                    })
+                },
+            },
+            |_| false,
+            "This Computer",
+            true,
+        );
+        {
+            let this = this.clone();
+            right_local.set_other_local(Some(Rc::new(move |entries| {
+                if let Some(w) = this.borrow().as_ref() {
+                    w.copy_local_entries(entries, Side::Remote, false);
+                }
+            })));
+        }
         let remote = RemotePanel::new(
             remote_model.clone(),
             id,
@@ -515,9 +586,13 @@ impl CommanderWindow {
         );
         let transfers = TransferView::new(queue.clone());
 
+        let right_stack = gtk::Stack::new();
+        right_stack.add_named(&remote.widget, Some("remote"));
+        right_stack.add_named(&right_local.widget, Some("local"));
+        right_stack.set_visible_child_name("remote");
         let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
         paned.set_start_child(Some(&local.widget));
-        paned.set_end_child(Some(&remote.widget));
+        paned.set_end_child(Some(&right_stack));
         paned.set_resize_start_child(true);
         paned.set_resize_end_child(true);
         paned.set_shrink_start_child(false);
@@ -556,6 +631,9 @@ impl CommanderWindow {
             id,
             local,
             remote,
+            right_local,
+            right_is_local: Cell::new(false),
+            right_stack,
             queue,
             settings: settings.clone(),
             sites,
@@ -607,12 +685,12 @@ impl CommanderWindow {
             commander.hidden.connect_toggled(move |button| {
                 let Some(w) = weak.upgrade() else { return };
                 let show = button.is_active();
-                match w.active.get() {
-                    Side::Local if w.local.model.show_hidden.get() != show => {
-                        w.local.model.show_hidden.set(show);
-                        w.local.model.reload();
+                match w.panel(w.active.get()) {
+                    PanelKind::Local(panel) if panel.model.show_hidden.get() != show => {
+                        panel.model.show_hidden.set(show);
+                        panel.model.reload();
                     }
-                    Side::Remote if w.remote.model.show_hidden.get() != show => {
+                    PanelKind::Server if w.remote.model.show_hidden.get() != show => {
                         w.remote.model.show_hidden.set(show);
                         let model = w.remote.model.clone();
                         glib::spawn_future_local(async move {
@@ -623,9 +701,9 @@ impl CommanderWindow {
                 }
             });
         }
-        {
+        for model in [&local_model, &right_local_model] {
             let weak = Rc::downgrade(&commander);
-            local_model.connect_changed(move || {
+            model.connect_changed(move || {
                 if let Some(w) = weak.upgrade() {
                     w.update_quick_view();
                     w.update_title();
@@ -731,10 +809,109 @@ impl CommanderWindow {
     }
 
     pub fn focus_active_panel(&self) {
-        match self.active.get() {
-            Side::Local => self.local.focus_list(),
-            Side::Remote => self.remote.focus_list(),
+        match self.panel(self.active.get()) {
+            PanelKind::Local(panel) => panel.focus_list(),
+            PanelKind::Server => self.remote.focus_list(),
         }
+    }
+
+    /// The panel on `side`: the left one is always local, the right one in "This Computer" mode.
+    fn panel(&self, side: Side) -> PanelKind {
+        match side {
+            Side::Local => PanelKind::Local(self.local.clone()),
+            Side::Remote if self.right_is_local.get() => PanelKind::Local(self.right_local.clone()),
+            Side::Remote => PanelKind::Server,
+        }
+    }
+
+    fn local_panel(&self, side: Side) -> Option<Rc<LocalPanel>> {
+        match self.panel(side) {
+            PanelKind::Local(panel) => Some(panel),
+            PanelKind::Server => None,
+        }
+    }
+
+    fn active_local(&self) -> Option<Rc<LocalPanel>> {
+        self.local_panel(self.active.get())
+    }
+
+    /// An error shown for a local panel.
+    fn panel_error(panel: &LocalPanel, message: String) {
+        *panel.model.error.borrow_mut() = Some(message);
+        panel.model.notify();
+    }
+
+    /// Switches the right panel between a server and a second local folder. Showing this
+    /// computer closes the connection, like Disconnect.
+    fn toggle_right_panel(self: &Rc<Self>) {
+        let local = !self.right_is_local.get();
+        if local {
+            let model = self.remote.model.clone();
+            glib::spawn_future_local(async move { model.disconnect().await });
+            self.right_local.model.reload();
+        }
+        self.show_right(local);
+        self.set_active(Side::Remote);
+        self.focus_active_panel();
+    }
+
+    fn show_right(self: &Rc<Self>, local: bool) {
+        self.right_is_local.set(local);
+        self.right_stack.set_visible_child_name(if local { "local" } else { "remote" });
+        let on_drop: Option<crate::ui::panels::LocalDropFn> = local.then(|| {
+            let weak = Rc::downgrade(self);
+            Rc::new(move |entries| {
+                if let Some(w) = weak.upgrade() {
+                    w.copy_local_entries(entries, Side::Local, false);
+                }
+            }) as crate::ui::panels::LocalDropFn
+        });
+        self.local.set_other_local(on_drop);
+        self.update_chrome();
+    }
+
+    /// Copies (or moves) local items into the folder of the local panel on `side`, through the
+    /// queue and its overwrite question, like uploads and downloads.
+    fn copy_local_entries(self: &Rc<Self>, entries: Vec<LocalEntry>, side: Side, is_move: bool) {
+        let Some(target) = self.local_panel(side) else { return };
+        if entries.is_empty() {
+            return;
+        }
+        let folder = target.model.current();
+        let mut items = Vec::new();
+        let mut mismatched = Vec::new();
+        let mut refused = Vec::new();
+        for entry in entries {
+            let source = PathBuf::from(&entry.path);
+            let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let destination = folder.join(&name);
+            if let Some(problem) = crate::local_copy::problem(&source, &destination, entry.is_directory) {
+                refused.push(problem);
+                continue;
+            }
+            let existing = std::fs::metadata(&destination).ok().map(|m| m.is_dir());
+            if existing.is_some_and(|is_dir| is_dir != entry.is_directory) {
+                mismatched.push(name);
+                continue;
+            }
+            items.push(PlannedTransfer {
+                name,
+                local_path: destination,
+                remote_path: String::new(),
+                is_directory: entry.is_directory,
+                remote_size: None,
+                exists: existing.is_some(),
+                exclude: Vec::new(),
+                source: Some(source),
+            });
+        }
+        if !refused.is_empty() {
+            Self::panel_error(&target, format!("Not copied: {}.", refused.join("; ")));
+        }
+        if items.is_empty() && mismatched.is_empty() {
+            return;
+        }
+        self.propose(TransferPlan { route: Route::Local(side), is_move, items, mismatched });
     }
 
     /// This tab's connection, for Copy to Another Server in other tabs.
@@ -771,6 +948,13 @@ impl CommanderWindow {
     fn update_title(&self) {
         let local = self.local.model.current();
         let folder = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
+        if self.right_is_local.get() {
+            let right = self.right_local.model.current();
+            let right_folder = right.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
+            self.title_label.set_text(&format!("{folder} ⇄ {right_folder}"));
+            self.title_label.set_tooltip_text(Some(&format!("{} ⇄ {}", local.display(), right.display())));
+            return;
+        }
         let title = match self.remote.model.profile.borrow().as_ref() {
             Some(profile) if self.remote.model.is_connected() => format!("{folder} ⇄ {}", profile.name),
             Some(profile) => format!("{folder} ⇄ {} (offline)", profile.name),
@@ -784,21 +968,25 @@ impl CommanderWindow {
         self.active.set(side);
         self.local.set_active(side == Side::Local);
         self.remote.set_active(side == Side::Remote);
+        self.right_local.set_active(side == Side::Remote);
         self.update_chrome();
         self.update_quick_view();
     }
 
     /// Labels and buttons that follow the active panel and the connection.
     fn update_chrome(&self) {
-        let local = self.active.get() == Side::Local;
-        set_button_label(&self.copy_button, if local { "F5 Copy →" } else { "F5 ← Copy" });
-        set_button_label(&self.move_button, if local { "F6 Move →" } else { "F6 ← Move" });
-        set_button_label(&self.terminal_button, if local { "Terminal" } else { "SSH Terminal" });
+        let left = self.active.get() == Side::Local;
+        set_button_label(&self.copy_button, if left { "F5 Copy →" } else { "F5 ← Copy" });
+        set_button_label(&self.move_button, if left { "F6 Move →" } else { "F6 ← Move" });
+        let active_local = self.active_local();
+        set_button_label(&self.terminal_button, if active_local.is_some() { "Terminal" } else { "SSH Terminal" });
         self.disconnect.set_visible(self.remote.model.is_connected());
         self.update_undo_button();
         self.update_title();
-        let show_hidden =
-            if local { self.local.model.show_hidden.get() } else { self.remote.model.show_hidden.get() };
+        let show_hidden = match active_local {
+            Some(panel) => panel.model.show_hidden.get(),
+            None => self.remote.model.show_hidden.get(),
+        };
         if self.hidden.is_active() != show_hidden {
             self.hidden.set_active(show_hidden);
         }
@@ -920,6 +1108,8 @@ impl CommanderWindow {
         }
         let (title, message) = if let Some(message) = self.local.model.error.borrow_mut().take() {
             ("Local file operation failed", message)
+        } else if let Some(message) = self.right_local.model.error.borrow_mut().take() {
+            ("Local file operation failed", message)
         } else if let Some(message) = self.remote.model.error.borrow_mut().take() {
             ("Remote operation failed", message)
         } else {
@@ -981,7 +1171,12 @@ impl CommanderWindow {
         match action {
             Action::Copy | Action::Move => {
                 let is_move = action == Action::Move;
-                match self.active.get() {
+                let side = self.active.get();
+                if let (Some(source), Some(_)) = (self.local_panel(side), self.local_panel(side.other())) {
+                    self.copy_local_entries(local_entries(source.model.selected_items()), side.other(), is_move);
+                    return;
+                }
+                match side {
                     Side::Local => {
                         let entries = self
                             .local
@@ -1007,11 +1202,11 @@ impl CommanderWindow {
             Action::Rename => self.rename_active_selection(),
             Action::Delete => self.confirm_delete(),
             Action::NewFolder => self.new_folder_in_active_panel(),
-            Action::Refresh => match self.active.get() {
-                Side::Local => {
-                    self.local.model.reload();
+            Action::Refresh => match self.panel(self.active.get()) {
+                PanelKind::Local(panel) => {
+                    panel.model.reload();
                 }
-                Side::Remote => {
+                PanelKind::Server => {
                     let model = self.remote.model.clone();
                     glib::spawn_future_local(async move {
                         model.refresh().await;
@@ -1024,6 +1219,9 @@ impl CommanderWindow {
                 let weak = Rc::downgrade(self);
                 site_manager::show(&self.window, self.sites.clone(), move |profile, password| {
                     let Some(w) = weak.upgrade() else { return };
+                    if w.right_is_local.get() {
+                        w.show_right(false);
+                    }
                     w.set_active(Side::Remote);
                     let model = w.remote.model.clone();
                     glib::spawn_future_local(async move { model.connect(profile, password).await });
@@ -1040,7 +1238,7 @@ impl CommanderWindow {
             }
             Action::FocusRemote => {
                 self.set_active(Side::Remote);
-                self.remote.focus_list();
+                self.focus_active_panel();
             }
             Action::CommandBar => self.show_command_bar(),
             Action::SmartSearch => self.show_smart_search(),
@@ -1067,6 +1265,7 @@ impl CommanderWindow {
                 let show = !self.settings.get().show_function_bar;
                 self.settings.update(|p| p.show_function_bar = show);
             }
+            Action::ToggleRightPanel => self.toggle_right_panel(),
         }
     }
 
@@ -1223,8 +1422,9 @@ impl CommanderWindow {
 
     /// Sends the local selection to several saved sites after a per-server preview.
     fn send_to_servers(self: &Rc<Self>) {
+        let source = self.active_local().unwrap_or_else(|| self.local.clone());
         let local: Vec<(PathBuf, bool)> =
-            self.local.model.selected_items().into_iter().map(|i| (i.path.clone(), i.is_directory)).collect();
+            source.model.selected_items().into_iter().map(|i| (i.path.clone(), i.is_directory)).collect();
         if local.is_empty() {
             dialogs::message(&self.window, "Send to Servers", "Select the files or folders to send in the local panel.");
             return;
@@ -1448,16 +1648,16 @@ impl CommanderWindow {
         let connected = self.remote.model.is_connected();
         let session = self.remote.model.session();
         // Several selected files: questions about all of them together.
-        let many: Vec<PreviewFile> = match self.active.get() {
-            Side::Local => self
-                .local
+        let active_local = self.active_local();
+        let many: Vec<PreviewFile> = match (&active_local, self.active.get()) {
+            (Some(panel), _) => panel
                 .model
                 .selected_items()
                 .into_iter()
                 .filter(|i| !i.is_directory)
                 .map(|i| PreviewFile::Local(i.path))
                 .collect(),
-            Side::Remote if connected => self
+            (None, _) if connected => self
                 .remote
                 .model
                 .selected_items()
@@ -1465,7 +1665,7 @@ impl CommanderWindow {
                 .filter(|i| !i.is_directory)
                 .map(|i| PreviewFile::Remote { session: session.clone(), path: i.path })
                 .collect(),
-            Side::Remote => Vec::new(),
+            (None, _) => Vec::new(),
         };
         if many.len() > 1 {
             let (allowed, refused): (Vec<PreviewFile>, Vec<PreviewFile>) =
@@ -1503,39 +1703,47 @@ impl CommanderWindow {
                 _ => None,
             }
         };
-        let (file, counterpart) = match self.active.get() {
-            Side::Local => {
-                let Some(item) = self.local.model.selected_items().into_iter().find(|i| !i.is_directory) else {
+        // The file selected in a local panel, or one with this name in its folder.
+        let local_counterpart = |panel: &LocalPanel, name: &str| -> Option<PathBuf> {
+            match panel.model.selected_items().as_slice() {
+                [only] if !only.is_directory => Some(only.path.clone()),
+                _ => Some(panel.model.current().join(name)).filter(|p| p.is_file()),
+            }
+        };
+        let (file, counterpart) = match active_local {
+            Some(panel) => {
+                let Some(item) = panel.model.selected_items().into_iter().find(|i| !i.is_directory) else {
                     dialogs::message(&self.window, "AI Preview", "Select a file first.");
                     return;
                 };
-                let counterpart = connected
-                    .then(|| {
-                        single_file(self.remote.model.selected_items()).or_else(|| {
-                            self.remote
-                                .model
-                                .items
-                                .borrow()
-                                .iter()
-                                .find(|i| !i.is_directory && i.name == item.name)
-                                .map(|i| i.path.clone())
+                if let Some(other) = self.local_panel(self.active.get().other()) {
+                    let counterpart = local_counterpart(&other, &item.name).map(PreviewFile::Local);
+                    (PreviewFile::Local(item.path), counterpart)
+                } else {
+                    let counterpart = connected
+                        .then(|| {
+                            single_file(self.remote.model.selected_items()).or_else(|| {
+                                self.remote
+                                    .model
+                                    .items
+                                    .borrow()
+                                    .iter()
+                                    .find(|i| !i.is_directory && i.name == item.name)
+                                    .map(|i| i.path.clone())
+                            })
                         })
-                    })
-                    .flatten()
-                    .map(|path| PreviewFile::Remote { session: session.clone(), path });
-                (PreviewFile::Local(item.path), counterpart)
+                        .flatten()
+                        .map(|path| PreviewFile::Remote { session: session.clone(), path });
+                    (PreviewFile::Local(item.path), counterpart)
+                }
             }
-            Side::Remote => {
+            None => {
                 let selected = self.remote.model.selected_items().into_iter().find(|i| !i.is_directory);
                 let Some(item) = selected.filter(|_| connected) else {
                     dialogs::message(&self.window, "AI Preview", "Select a file first.");
                     return;
                 };
-                let local = self.local.model.selected_items();
-                let counterpart = match local.as_slice() {
-                    [only] if !only.is_directory => Some(only.path.clone()),
-                    _ => Some(self.local.model.current().join(remote_path::name(&item.path))).filter(|p| p.is_file()),
-                };
+                let counterpart = local_counterpart(&self.local, &remote_path::name(&item.path));
                 (PreviewFile::Remote { session: session.clone(), path: item.path }, counterpart.map(PreviewFile::Local))
             }
         };
@@ -1614,9 +1822,10 @@ impl CommanderWindow {
                 .map(|i| i.path.to_string_lossy().into_owned())
                 .collect(),
             remote,
+            // The command bar knows the left folder and the server; "This Computer" on the right is not described.
             active: match self.active.get() {
-                Side::Local => command_agent::Side::Local,
-                Side::Remote => command_agent::Side::Remote,
+                Side::Remote if !self.right_is_local.get() => command_agent::Side::Remote,
+                _ => command_agent::Side::Local,
             },
             exclusions: self.ai_exclusions(),
         }
@@ -1738,15 +1947,15 @@ impl CommanderWindow {
         if !self.quick_view.widget.is_visible() {
             return;
         }
-        let (target, stamp) = match self.active.get() {
-            Side::Local => match self.local.model.selected_items().into_iter().next() {
+        let (target, stamp) = match self.panel(self.active.get()) {
+            PanelKind::Local(panel) => match panel.model.selected_items().into_iter().next() {
                 Some(item) => (
                     Target::Local { path: item.path.clone(), is_directory: item.is_directory },
                     format!("{:?}{:?}", item.size, item.modified),
                 ),
                 None => (Target::Nothing, String::new()),
             },
-            Side::Remote => match self.remote.model.selected_items().into_iter().next() {
+            PanelKind::Server => match self.remote.model.selected_items().into_iter().next() {
                 Some(item) if self.remote.model.is_connected() => (
                     Target::Remote {
                         session: self.remote.model.session(),
@@ -1765,16 +1974,30 @@ impl CommanderWindow {
     // MARK: - Compare & Sync
 
     fn show_compare_folders(self: &Rc<Self>) {
-        if !self.remote.model.is_connected() {
+        let target = if self.right_is_local.get() {
+            let (left, right) = (self.local.model.current(), self.right_local.model.current());
+            // One folder inside the other: the inner one would show up as an extra item of the outer one.
+            if crate::local_copy::contains(&left, &right) || crate::local_copy::contains(&right, &left) {
+                dialogs::message(
+                    &self.window,
+                    "Compare & Sync",
+                    "These folders are the same, or one is inside the other, so they cannot be synchronized. \
+                     Open two separate folders.",
+                );
+                return;
+            }
+            SyncTarget::Local(right)
+        } else if self.remote.model.is_connected() {
+            SyncTarget::Server(self.remote.model.session(), self.remote.model.current_path())
+        } else {
             dialogs::message(&self.window, "Compare & Sync", "Connect to a site first: the local folder is compared with the remote one.");
             return;
-        }
+        };
         let weak = Rc::downgrade(self);
         sync_window::show(
             &self.window,
             self.local.model.current(),
-            self.remote.model.current_path(),
-            self.remote.model.session(),
+            target,
             move |run| {
                 if let Some(w) = weak.upgrade() {
                     w.run_sync(run);
@@ -1786,8 +2009,15 @@ impl CommanderWindow {
     /// Runs an approved synchronization: local deletes to the Trash, remote deletes to the server
     /// trash (one Undo step), transfers through the queue.
     fn run_sync(self: &Rc<Self>, run: SyncRun) {
+        let (session, remote_root) = match run.target.clone() {
+            SyncTarget::Local(right) => {
+                self.run_local_sync(run, right);
+                return;
+            }
+            SyncTarget::Server(session, path) => (session, path),
+        };
         let model = self.remote.model.clone();
-        if !Arc::ptr_eq(&run.session, &model.session()) || !model.is_connected() {
+        if !Arc::ptr_eq(&session, &model.session()) || !model.is_connected() {
             self.remote_error("The connection changed before the synchronization started. Nothing was changed.".into());
             return;
         }
@@ -1810,9 +2040,9 @@ impl CommanderWindow {
         for transfer in &plan.uploads {
             let weak = Rc::downgrade(self);
             self.queue.enqueue_upload(
-                run.session.clone(),
+                session.clone(),
                 run.local_root.join(&transfer.path),
-                remote_path::join(&run.remote_root, &transfer.path),
+                remote_path::join(&remote_root, &transfer.path),
                 transfer.is_directory,
                 false,
                 compress,
@@ -1827,8 +2057,8 @@ impl CommanderWindow {
         for transfer in &plan.downloads {
             let weak = Rc::downgrade(self);
             self.queue.enqueue_download(
-                run.session.clone(),
-                remote_path::join(&run.remote_root, &transfer.path),
+                session.clone(),
+                remote_path::join(&remote_root, &transfer.path),
                 run.local_root.join(&transfer.path),
                 (!transfer.is_directory).then_some(transfer.size),
                 transfer.is_directory,
@@ -1845,12 +2075,12 @@ impl CommanderWindow {
         if plan.delete_remote.is_empty() {
             return;
         }
-        let paths: Vec<String> = plan.delete_remote.iter().map(|p| remote_path::join(&run.remote_root, p)).collect();
+        let paths: Vec<String> = plan.delete_remote.iter().map(|p| remote_path::join(&remote_root, p)).collect();
         let title = match paths.as_slice() {
             [one] => format!("Sync: delete {}", remote_path::name(one)),
             _ => format!("Sync: delete {} items", paths.len()),
         };
-        let (weak, session) = (Rc::downgrade(self), run.session.clone());
+        let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let errors = model.trash_paths(&session, paths, title).await;
             if !Arc::ptr_eq(&session, &model.session()) {
@@ -1863,7 +2093,49 @@ impl CommanderWindow {
         });
     }
 
-    /// Reloads the panels once finished transfers pause, instead of once per file.
+    /// Compare & Sync of two local folders: "uploads" copy left → right, "downloads" right → left,
+    /// deletes go to the Trash.
+    fn run_local_sync(self: &Rc<Self>, run: SyncRun, right: PathBuf) {
+        let plan = run.plan;
+        let mut errors = Vec::new();
+        for (root, relatives) in [(&run.local_root, &plan.delete_local), (&right, &plan.delete_remote)] {
+            for relative in relatives {
+                let path = root.join(relative);
+                if let Err(error) = trash_with_gio(&path) {
+                    errors.push(format!("{}: {error}", path.display()));
+                }
+            }
+        }
+        if !plan.delete_local.is_empty() || !plan.delete_remote.is_empty() {
+            self.local.model.reload();
+            self.right_local.model.reload();
+        }
+        if !errors.is_empty() {
+            self.local_error(format!("Cannot move to the Trash:\n{}", errors.join("\n")));
+        }
+        for (transfers, from, to, right_side) in
+            [(&plan.uploads, &run.local_root, &right, true), (&plan.downloads, &right, &run.local_root, false)]
+        {
+            for transfer in transfers {
+                let weak = Rc::downgrade(self);
+                self.queue.enqueue_local_copy(
+                    from.join(&transfer.path),
+                    to.join(&transfer.path),
+                    transfer.is_directory,
+                    false,
+                    if transfer.is_directory { run.exclude.clone() } else { Vec::new() },
+                    move || {
+                        if let Some(w) = weak.upgrade() {
+                            w.schedule_reload(!right_side, right_side);
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    /// Reloads the panels once finished transfers pause, instead of once per file. `remote` is
+    /// the right panel, whether it shows a server or this computer.
     fn schedule_reload(self: &Rc<Self>, local: bool, remote: bool) {
         let (pending_local, pending_remote) = self.pending_reload.get();
         self.pending_reload.set((pending_local || local, pending_remote || remote));
@@ -1880,6 +2152,7 @@ impl CommanderWindow {
                 w.local.model.reload();
             }
             if remote {
+                w.right_local.model.reload();
                 let model = w.remote.model.clone();
                 glib::spawn_future_local(async move {
                     model.reload().await;
@@ -1892,10 +2165,11 @@ impl CommanderWindow {
 
     fn show_batch_rename(self: &Rc<Self>) {
         let side = self.active.get();
-        let (paths, taken, place) = match side {
-            Side::Local => {
-                let selected = self.local.model.selected_items();
-                let folder = self.local.model.current();
+        let is_local = self.active_local().is_some();
+        let (paths, taken, place) = match self.panel(side) {
+            PanelKind::Local(panel) => {
+                let selected = panel.model.selected_items();
+                let folder = panel.model.current();
                 let chosen: std::collections::HashSet<String> = selected.iter().map(|i| i.name.clone()).collect();
                 let names = std::fs::read_dir(&folder)
                     .map(|entries| {
@@ -1910,7 +2184,7 @@ impl CommanderWindow {
                 let key = paths.first().map(|p| remote_path::parent(p)).unwrap_or_default();
                 (paths, std::collections::HashMap::from([(key, names)]), "on this computer")
             }
-            Side::Remote => {
+            PanelKind::Server => {
                 if !self.remote.model.is_connected() {
                     return;
                 }
@@ -1941,9 +2215,10 @@ impl CommanderWindow {
         let weak = Rc::downgrade(self);
         // Only names go to the assistant, and none of the excluded items.
         let exclusions = self.ai_exclusions();
-        let home = match side {
-            Side::Local => Some(glib::home_dir().to_string_lossy().into_owned()),
-            Side::Remote => self.remote.model.home.borrow().clone(),
+        let home = if is_local {
+            Some(glib::home_dir().to_string_lossy().into_owned())
+        } else {
+            self.remote.model.home.borrow().clone()
         };
         let assistant = rename_window::Assistant {
             model: crate::llm::from_settings(&self.settings.get()),
@@ -1951,16 +2226,16 @@ impl CommanderWindow {
         };
         rename_window::show(&self.window, place, paths, taken, assistant, move |rows| {
             let Some(w) = weak.upgrade() else { return };
-            match side {
-                Side::Local => {
+            match w.panel(side) {
+                PanelKind::Local(panel) => {
                     let tag = crate::site::new_id().replace('-', "")[..8].to_lowercase();
                     let outcome = batch_rename::execute(&rows, &tag, batch_rename::rename_local);
-                    w.local.model.reload();
+                    panel.model.reload();
                     if !outcome.errors.is_empty() {
-                        w.local_error(format!("Some items were not renamed:\n{}", outcome.errors.join("\n")));
+                        Self::panel_error(&panel, format!("Some items were not renamed:\n{}", outcome.errors.join("\n")));
                     }
                 }
-                Side::Remote => {
+                PanelKind::Server => {
                     let model = w.remote.model.clone();
                     glib::spawn_future_local(async move { model.rename_batch(rows).await });
                 }
@@ -1973,7 +2248,7 @@ impl CommanderWindow {
     /// F4: local files open in the editor as they are; a remote file is downloaded, opened, and
     /// uploaded again whenever the editor saves it.
     fn edit_selected_file(self: &Rc<Self>) {
-        if self.active.get() == Side::Local {
+        if self.active_local().is_some() {
             self.view_selected_file();
             return;
         }
@@ -2155,13 +2430,13 @@ impl CommanderWindow {
 
     fn open_terminal_for_active_panel(self: &Rc<Self>) {
         let prefs = self.settings.get();
-        match self.active.get() {
-            Side::Local => {
-                if let Err(error) = launchers::open_terminal_in(&prefs, &self.local.model.current()) {
-                    self.local_error(format!("Cannot open a terminal: {error}"));
+        match self.panel(self.active.get()) {
+            PanelKind::Local(panel) => {
+                if let Err(error) = launchers::open_terminal_in(&prefs, &panel.model.current()) {
+                    Self::panel_error(&panel, format!("Cannot open a terminal: {error}"));
                 }
             }
-            Side::Remote => {
+            PanelKind::Server => {
                 if !self.remote.model.is_connected() {
                     self.remote_error("Connect to a site before opening a remote terminal.".into());
                     return;
@@ -2182,14 +2457,14 @@ impl CommanderWindow {
 
     fn view_selected_file(self: &Rc<Self>) {
         let prefs = self.settings.get();
-        match self.active.get() {
-            Side::Local => {
-                let Some(item) = self.local.model.selected_items().into_iter().find(|i| !i.is_directory) else { return };
+        match self.panel(self.active.get()) {
+            PanelKind::Local(panel) => {
+                let Some(item) = panel.model.selected_items().into_iter().find(|i| !i.is_directory) else { return };
                 if let Err(error) = launchers::open_in_editor(&prefs, &item.path) {
-                    self.local_error(format!("Cannot open {}: {error}", item.name));
+                    Self::panel_error(&panel, format!("Cannot open {}: {error}", item.name));
                 }
             }
-            Side::Remote => {
+            PanelKind::Server => {
                 let Some(item) = self.remote.model.selected_items().into_iter().find(|i| !i.is_directory) else { return };
                 if !self.remote.model.is_connected() {
                     return;
@@ -2212,9 +2487,10 @@ impl CommanderWindow {
     /// Opens the Permissions dialog for the active panel's selection (symbolic links are left out).
     fn show_permissions(self: &Rc<Self>) {
         let side = self.active.get();
-        let (targets, skipped) = match side {
-            Side::Local => self.local.model.permission_targets(),
-            Side::Remote => {
+        let is_local = self.active_local().is_some();
+        let (targets, skipped) = match self.panel(side) {
+            PanelKind::Local(panel) => panel.model.permission_targets(),
+            PanelKind::Server => {
                 if !self.remote.model.is_connected() {
                     return;
                 }
@@ -2232,16 +2508,16 @@ impl CommanderWindow {
         };
         let names: Vec<String> = targets.iter().map(|t| remote_path::name(&t.path)).collect();
         let mut message = crate::permissions::message(&names, skipped);
-        if side == Side::Remote {
+        if !is_local {
             message.push_str(" You can undo this with Undo (Ctrl+Alt+Z).");
         }
         let initial = first.mode;
         let weak = Rc::downgrade(self);
         permissions_dialog::show(&self.window, &message, initial, move |mode| {
             let Some(w) = weak.upgrade() else { return };
-            match side {
-                Side::Local => w.local.model.change_permissions(&targets, mode),
-                Side::Remote => {
+            match w.panel(side) {
+                PanelKind::Local(panel) => panel.model.change_permissions(&targets, mode),
+                PanelKind::Server => {
                     let (model, targets) = (w.remote.model.clone(), targets.clone());
                     glib::spawn_future_local(async move { model.change_permissions(targets, mode).await });
                 }
@@ -2250,10 +2526,10 @@ impl CommanderWindow {
     }
 
     fn rename_active_selection(self: &Rc<Self>) {
-        let name = match self.active.get() {
-            Side::Local => self.local.model.selected_items().into_iter().next().map(|i| i.name),
+        let name = match self.panel(self.active.get()) {
+            PanelKind::Local(panel) => panel.model.selected_items().into_iter().next().map(|i| i.name),
             // Search results show a path below the searched folder; only the last part is renamed.
-            Side::Remote => self.remote.model.selected_items().into_iter().next().map(|i| remote_path::name(&i.path)),
+            PanelKind::Server => self.remote.model.selected_items().into_iter().next().map(|i| remote_path::name(&i.path)),
         };
         let Some(name) = name else { return };
         let side = self.active.get();
@@ -2261,9 +2537,9 @@ impl CommanderWindow {
         dialogs::text_input(&self.window, "Rename", &format!("Enter a new name for {name}."), &name, "Rename",
             move |text| {
                 let Some(w) = weak.upgrade() else { return };
-                match side {
-                    Side::Local => w.local.model.rename_selected(&text),
-                    Side::Remote => {
+                match w.panel(side) {
+                    PanelKind::Local(panel) => panel.model.rename_selected(&text),
+                    PanelKind::Server => {
                         let model = w.remote.model.clone();
                         glib::spawn_future_local(async move { model.rename_selected(&text).await });
                     }
@@ -2273,9 +2549,9 @@ impl CommanderWindow {
 
     fn new_folder_in_active_panel(self: &Rc<Self>) {
         let side = self.active.get();
-        let location = match side {
-            Side::Local => self.local.model.current().to_string_lossy().into_owned(),
-            Side::Remote => {
+        let location = match self.panel(side) {
+            PanelKind::Local(panel) => panel.model.current().to_string_lossy().into_owned(),
+            PanelKind::Server => {
                 if !self.remote.model.is_connected() {
                     return;
                 }
@@ -2286,9 +2562,9 @@ impl CommanderWindow {
         dialogs::text_input(&self.window, "New Folder", &format!("Create a folder in {location}."), "New Folder",
             "Create", move |text| {
                 let Some(w) = weak.upgrade() else { return };
-                match side {
-                    Side::Local => w.local.model.create_folder(&text),
-                    Side::Remote => {
+                match w.panel(side) {
+                    PanelKind::Local(panel) => panel.model.create_folder(&text),
+                    PanelKind::Server => {
                         let model = w.remote.model.clone();
                         glib::spawn_future_local(async move { model.create_folder(&text).await });
                     }
@@ -2298,17 +2574,18 @@ impl CommanderWindow {
 
     fn confirm_delete(self: &Rc<Self>) {
         let side = self.active.get();
-        let names: Vec<String> = match side {
-            Side::Local => self.local.model.selected_items().into_iter().map(|i| i.name).collect(),
-            Side::Remote => self.remote.model.selected_items().into_iter().map(|i| i.name).collect(),
+        let is_local = self.active_local().is_some();
+        let names: Vec<String> = match self.panel(side) {
+            PanelKind::Local(panel) => panel.model.selected_items().into_iter().map(|i| i.name).collect(),
+            PanelKind::Server => self.remote.model.selected_items().into_iter().map(|i| i.name).collect(),
         };
         if names.is_empty() {
             return;
         }
-        let message = match (side, names.as_slice()) {
-            (Side::Local, [one]) => format!("Move {one} to Trash?"),
-            (Side::Local, _) => format!("Move {} selected items to Trash?", names.len()),
-            (Side::Remote, _) => {
+        let message = match (is_local, names.as_slice()) {
+            (true, [one]) => format!("Move {one} to Trash?"),
+            (true, _) => format!("Move {} selected items to Trash?", names.len()),
+            (false, _) => {
                 let paths: Vec<String> = self.remote.model.selected_items().into_iter().map(|i| i.path).collect();
                 journal::delete_message(&names, self.remote.model.home.borrow().as_deref(), &paths)
             }
@@ -2317,9 +2594,9 @@ impl CommanderWindow {
         dialogs::choose(&self.window, "Delete selected items?", &message,
             &[("Cancel", ButtonStyle::Cancel), ("Delete", ButtonStyle::Destructive)], move |choice| {
                 let (Some(w), Some(_)) = (weak.upgrade(), choice) else { return };
-                match side {
-                    Side::Local => w.local.model.delete_selected(),
-                    Side::Remote => {
+                match w.panel(side) {
+                    PanelKind::Local(panel) => panel.model.delete_selected(),
+                    PanelKind::Server => {
                         let model = w.remote.model.clone();
                         glib::spawn_future_local(async move { model.delete_selected().await });
                     }
@@ -2393,9 +2670,10 @@ impl CommanderWindow {
                     remote_size: None,
                     exists: existing.is_some(),
                     exclude: candidate.exclude,
+                    source: None,
                 });
             }
-            w.propose(TransferPlan { direction: Direction::Upload, is_move, session, items, mismatched });
+            w.propose(TransferPlan { route: Route::Upload(session), is_move, items, mismatched });
         });
     }
 
@@ -2440,10 +2718,11 @@ impl CommanderWindow {
                 remote_size: candidate.size,
                 exists: existing.is_some(),
                 exclude: candidate.exclude,
+                source: None,
             });
         }
         let session = self.remote.model.session();
-        self.propose(TransferPlan { direction: Direction::Download, is_move, session, items, mismatched });
+        self.propose(TransferPlan { route: Route::Download(session), is_move, items, mismatched });
     }
 
     /// Starts conflict-free plans immediately; otherwise asks before anything is replaced.
@@ -2475,14 +2754,14 @@ impl CommanderWindow {
         buttons.push(("Overwrite", ButtonStyle::Destructive));
         let overwrite_index = buttons.len() - 1;
         // Configuration files about to be replaced on the server can be reviewed first.
-        let review: Vec<(PreviewFile, PreviewFile)> = if plan.direction == Direction::Upload {
+        let review: Vec<(PreviewFile, PreviewFile)> = if let Route::Upload(session) = &plan.route {
             conflicts
                 .iter()
                 .filter(|c| !c.is_directory && crate::ai_preview::is_config_name(&c.name))
                 .map(|c| {
                     (
                         PreviewFile::Local(c.local_path.clone()),
-                        PreviewFile::Remote { session: plan.session.clone(), path: c.remote_path.clone() },
+                        PreviewFile::Remote { session: session.clone(), path: c.remote_path.clone() },
                     )
                 })
                 .filter(|(local, server)| !self.preview_excluded(local) && !self.preview_excluded(server))
@@ -2536,20 +2815,21 @@ impl CommanderWindow {
     fn overwrite_message(&self, plan: &TransferPlan) -> String {
         let conflicts = plan.conflicts();
         // Command-bar plans may target any folder, so name the one the conflicts are in.
+        let upload = matches!(plan.route, Route::Upload(_));
         let mut folders: Vec<String> = conflicts
             .iter()
-            .map(|c| match plan.direction {
-                Direction::Upload => remote_path::parent(&c.remote_path),
-                Direction::Download => c.local_path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+            .map(|c| {
+                if upload {
+                    remote_path::parent(&c.remote_path)
+                } else {
+                    c.local_path.parent().map(|p| p.display().to_string()).unwrap_or_default()
+                }
             })
             .collect();
         folders.sort();
         folders.dedup();
         let folder = if folders.len() == 1 { format!("in {}", folders[0]) } else { "in their destination folders".into() };
-        let place = match plan.direction {
-            Direction::Upload => format!("on the server {folder}"),
-            Direction::Download => folder,
-        };
+        let place = if upload { format!("on the server {folder}") } else { folder };
         let names: Vec<String> = conflicts.iter().map(|c| c.name.clone()).collect();
         let mut lines = vec![format!("Already {place}: {}.", name_list(&names))];
         lines.push("Overwriting replaces existing files and cannot be undone.".into());
@@ -2565,13 +2845,23 @@ impl CommanderWindow {
         }
         if plan.is_move {
             lines.push("Moved sources are removed only after their copy is verified; skipped items stay where they are.".into());
+            if matches!(plan.route, Route::Local(_)) {
+                lines.push("Moved items go to the Trash after they are copied.".into());
+            }
         }
         lines.join("\n\n")
     }
 
     fn start(self: &Rc<Self>, plan: &TransferPlan, including_existing: bool) {
+        let session = match &plan.route {
+            Route::Local(side) => {
+                self.start_local(plan, *side, including_existing);
+                return;
+            }
+            Route::Upload(session) | Route::Download(session) => session.clone(),
+        };
         // The user may have reconnected elsewhere while the question was open.
-        if !Arc::ptr_eq(&plan.session, &self.remote.model.session()) || !self.remote.model.is_connected() {
+        if !Arc::ptr_eq(&session, &self.remote.model.session()) || !self.remote.model.is_connected() {
             if !plan.items.is_empty() {
                 self.remote_error("The connection changed before the transfer started. Nothing was transferred.".into());
             }
@@ -2581,10 +2871,11 @@ impl CommanderWindow {
         for item in plan.items.iter().filter(|i| including_existing || !i.exists) {
             let weak = Rc::downgrade(self);
             let is_move = plan.is_move;
-            match plan.direction {
-                Direction::Upload => {
+            match plan.route {
+                Route::Local(_) => {}
+                Route::Upload(_) => {
                     self.queue.enqueue_upload(
-                        plan.session.clone(),
+                        session.clone(),
                         item.local_path.clone(),
                         item.remote_path.clone(),
                         item.is_directory,
@@ -2603,8 +2894,8 @@ impl CommanderWindow {
                         },
                     );
                 }
-                Direction::Download => self.queue.enqueue_download(
-                    plan.session.clone(),
+                Route::Download(_) => self.queue.enqueue_download(
+                    session.clone(),
                     item.remote_path.clone(),
                     item.local_path.clone(),
                     item.remote_size,
@@ -2627,14 +2918,49 @@ impl CommanderWindow {
         }
     }
 
+    /// Local copies between the two panels; the right panel may have gone back to a server
+    /// while the question was open.
+    fn start_local(self: &Rc<Self>, plan: &TransferPlan, side: Side, including_existing: bool) {
+        let (Some(_), Some(_)) = (self.local_panel(side), self.local_panel(side.other())) else {
+            if !plan.items.is_empty() {
+                self.remote_error("The right panel no longer shows this computer. Nothing was copied.".into());
+            }
+            return;
+        };
+        for item in plan.items.iter().filter(|i| including_existing || !i.exists) {
+            let Some(source) = item.source.clone() else { continue };
+            let (weak, is_move) = (Rc::downgrade(self), plan.is_move);
+            self.queue.enqueue_local_copy(source, item.local_path.clone(), item.is_directory, is_move, Vec::new(), move || {
+                let Some(w) = weak.upgrade() else { return };
+                // The panel copied into, and the source panel after a move.
+                let (right, left) = if side == Side::Remote { (true, is_move) } else { (is_move, true) };
+                w.reload_local(right, left);
+            });
+        }
+    }
+
+    /// Reloads the left and/or the right local panel.
+    fn reload_local(&self, right: bool, left: bool) {
+        if left {
+            self.local.model.reload();
+        }
+        if right && self.right_is_local.get() {
+            self.right_local.model.reload();
+        }
+    }
+
     fn report_skipped(&self, plan: &TransferPlan) {
         let message = format!(
             "Skipped {}: the destination already has a file where a folder would go, or a folder where a file would go.",
             name_list(&plan.mismatched)
         );
-        match plan.direction {
-            Direction::Upload => self.remote_error(message),
-            Direction::Download => self.local_error(message),
+        match &plan.route {
+            Route::Upload(_) => self.remote_error(message),
+            Route::Download(_) => self.local_error(message),
+            Route::Local(side) => match self.local_panel(*side) {
+                Some(panel) => Self::panel_error(&panel, message),
+                None => self.local_error(message),
+            },
         }
     }
 }
@@ -2658,6 +2984,7 @@ pub fn show_shortcuts(parent: &gtk::ApplicationWindow) {
         ("Backspace", "Go to parent folder"),
         ("Ctrl+Shift+S", "Site Manager"),
         ("Ctrl+Shift+D", "Disconnect"),
+        ("Ctrl+Shift+L", "Right panel: this computer (a second local folder) or a server"),
         ("Ctrl+Shift+T", "Open terminal (SSH shell in the remote panel)"),
         ("Ctrl+K", "Command bar: describe what to do in your own words"),
         ("Ctrl+Shift+F", "Smart search: find files on the server by description"),

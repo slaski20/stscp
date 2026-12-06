@@ -155,13 +155,23 @@ pub struct LocalPanel {
     path: gtk::Entry,
     search: gtk::SearchEntry,
     shown_path: RefCell<PathBuf>,
+    menu: gio::Menu,
+    /// Rows dropped from the other local panel ("This Computer" on the right); `None` while the
+    /// other panel shows a server.
+    on_drop_local: RefCell<Option<LocalDropFn>>,
 }
 
+pub type LocalDropFn = Rc<dyn Fn(Vec<LocalEntry>)>;
+
 impl LocalPanel {
+    /// `title` is "Local" for the left panel and "This Computer" for the right one; `server_button`
+    /// adds a button that shows a server in this panel again (right panel only).
     pub fn new(
         model: Rc<LocalPanelModel>,
         hooks: PanelHooks<LocalFileItem>,
         on_drop_download: impl Fn(RemotePayload) -> bool + 'static,
+        title: &str,
+        server_button: bool,
     ) -> Rc<Self> {
         let widget = panel_box();
         let header = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -169,11 +179,16 @@ impl LocalPanel {
         header.set_margin_bottom(10);
         header.set_margin_start(10);
         header.set_margin_end(10);
-        let (top, icon) = header_row("computer-symbolic", "Local");
+        let (top, icon) = header_row("computer-symbolic", title);
         let path = path_entry();
         let refresh = icon_button("view-refresh-symbolic", "Refresh");
         top.append(&path);
         top.append(&refresh);
+        if server_button {
+            let server = icon_button("network-server-symbolic", "Show a server in this panel again (Ctrl+Shift+L)");
+            server.set_action_name(Some("win.toggle-right-panel"));
+            top.append(&server);
+        }
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Filter files"));
         header.append(&top);
@@ -243,6 +258,8 @@ impl LocalPanel {
             path,
             search,
             shown_path: RefCell::new(PathBuf::new()),
+            menu: menu.clone(),
+            on_drop_local: RefCell::new(None),
         });
         let hooks = Rc::new(hooks);
         let activate: Rc<dyn Fn()> = {
@@ -313,10 +330,28 @@ impl LocalPanel {
                 ))
             });
         }
-        drop_target(&panel.widget, &[DragToken::static_type()], move |value| {
-            let Ok(token) = value.get::<DragToken>() else { return false };
-            drag::remote_payload(&token.0).map(&on_drop_download).unwrap_or(false)
-        });
+        {
+            let weak = Rc::downgrade(&panel);
+            drop_target(&panel.widget, &[DragToken::static_type()], move |value| {
+                let Ok(token) = value.get::<DragToken>() else { return false };
+                if let Some(entries) = drag::local_payload(&token.0) {
+                    let Some(panel) = weak.upgrade() else { return false };
+                    let Some(handler) = panel.on_drop_local.borrow().clone() else { return false };
+                    // Rows dropped back onto their own folder stay where they are.
+                    let folder = panel.model.current();
+                    let entries: Vec<LocalEntry> = entries
+                        .into_iter()
+                        .filter(|e| std::path::Path::new(&e.path).parent() != Some(folder.as_path()))
+                        .collect();
+                    if entries.is_empty() {
+                        return false;
+                    }
+                    handler(entries);
+                    return true;
+                }
+                drag::remote_payload(&token.0).map(&on_drop_download).unwrap_or(false)
+            });
+        }
 
         let group = gio::SimpleActionGroup::new();
         {
@@ -391,6 +426,21 @@ impl LocalPanel {
     pub fn focus_list(&self) {
         self.list.view.grab_focus();
     }
+
+    /// The other panel is local too ("This Computer" on the right): Copy and Move go to it, and
+    /// rows dragged from it are copied here through `on_drop`.
+    pub fn set_other_local(&self, on_drop: Option<LocalDropFn>) {
+        let (copy, moving) = if on_drop.is_some() {
+            ("Copy to Other Panel", "Move to Other Panel")
+        } else {
+            ("Copy to Remote", "Move to Remote")
+        };
+        self.menu.remove(1);
+        self.menu.insert(1, Some(copy), Some("local.copy"));
+        self.menu.remove(2);
+        self.menu.insert(2, Some(moving), Some("local.move"));
+        *self.on_drop_local.borrow_mut() = on_drop;
+    }
 }
 
 fn open_local(model: &LocalPanelModel, item: &LocalFileItem) {
@@ -431,6 +481,7 @@ pub struct RemotePanel {
     placeholder_title: gtk::Label,
     placeholder_message: gtk::Label,
     placeholder_button: gtk::Button,
+    local_button: gtk::Button,
     explain_button: gtk::Button,
     on_explain: RefCell<Option<Rc<dyn Fn(String)>>>,
     shown_path: RefCell<String>,
@@ -569,9 +620,16 @@ impl RemotePanel {
         let explain_button = gtk::Button::with_label("Explain");
         explain_button.add_css_class("pill");
         explain_button.set_tooltip_text(Some("What went wrong and how to fix it"));
+        let local_button = gtk::Button::with_label("This Computer");
+        local_button.add_css_class("pill");
+        local_button.set_tooltip_text(Some(
+            "Show a folder of this computer in this panel, to copy between two local folders (Ctrl+Shift+L)",
+        ));
+        local_button.set_action_name(Some("win.toggle-right-panel"));
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         buttons.set_halign(gtk::Align::Center);
         buttons.append(&placeholder_button);
+        buttons.append(&local_button);
         buttons.append(&explain_button);
         placeholder.append(&buttons);
         placeholder_button.connect_clicked(move |_| on_open_site_manager());
@@ -597,6 +655,7 @@ impl RemotePanel {
             placeholder_title,
             placeholder_message,
             placeholder_button,
+            local_button,
             explain_button,
             on_explain: RefCell::new(None),
             shown_path: RefCell::new(String::new()),
@@ -788,7 +847,8 @@ impl RemotePanel {
             ConnectionState::Disconnected => (
                 "network-offline-symbolic",
                 "Not connected",
-                "Open the Site Manager to connect to an SFTP server.".to_string(),
+                "Open the Site Manager to connect to an SFTP server, or show a second folder of this computer here."
+                    .to_string(),
                 true,
             ),
             ConnectionState::Connecting => (
@@ -808,6 +868,7 @@ impl RemotePanel {
             self.placeholder_message.set_text(&message);
             self.placeholder_message.set_visible(!message.is_empty());
             self.placeholder_button.set_visible(button);
+            self.local_button.set_visible(matches!(state, ConnectionState::Disconnected));
             self.explain_button.set_visible(matches!(state, ConnectionState::Failed(_)));
             self.stack.set_visible_child_name("placeholder");
         }

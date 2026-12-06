@@ -43,6 +43,8 @@ pub const COMMANDS: &[Command] = &[
     c("Open Terminal", "Ctrl+Shift+T", "win.terminal", "shell ssh console"),
     c("Site Manager", "Ctrl+Shift+S", "win.site-manager", "connect servers hosts"),
     c("Disconnect", "Ctrl+Shift+D", "win.disconnect", "close connection"),
+    c("Right Panel: This Computer or Server", "Ctrl+Shift+L", "win.toggle-right-panel",
+      "local folder two local panels copy between folders disk usb"),
     c("Focus Local Panel", "Ctrl+1", "win.focus-local", "left"),
     c("Focus Remote Panel", "Ctrl+2", "win.focus-remote", "right"),
     c("New Tab", "Ctrl+T", "win.new-tab", "open"),

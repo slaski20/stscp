@@ -46,6 +46,7 @@ private struct TransferRow: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: task.relayTo != nil ? "server.rack"
+                  : task.isLocal ? "arrow.left.arrow.right.circle"
                   : task.direction == .upload ? "arrow.up.circle" : "arrow.down.circle")
                 .foregroundStyle(color)
 

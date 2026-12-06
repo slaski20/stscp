@@ -6,11 +6,11 @@ import SwiftUI
 /// The Compare & Sync sheet (⌘⇧C; port of `ui/folder_sync.rs`): lists the local and the remote
 /// folder of the panels, shows what is missing, newer or different, and what the chosen direction
 /// would do with each item. Synchronize asks once more, then hands the plan to the commander view,
-/// which queues the transfers and sends deletes to the trash.
+/// which queues the transfers and sends deletes to the trash. With "This Mac" in the right panel
+/// both folders are local: "upload" then means left → right.
 struct FolderSyncView: View {
     let localRoot: URL
-    let remoteRoot: String
-    let session: SSHSession
+    let target: FolderSyncTarget
     /// The approved plan and the names skipped inside transferred folders.
     let onRun: (FolderSync.Plan, [String]) -> Void
     let onClose: () -> Void
@@ -49,13 +49,14 @@ struct FolderSyncView: View {
     private var summary: String {
         let differing = rows.filter { $0.status != .same && $0.inside == nil }.count
         let first = "\(rows.count) items compared, \(differing) differ\(differing == 1 ? "s" : "")."
-        return ([first] + plan.summary).joined(separator: "\n")
+        return ([first] + plan.summary(localPair: isLocalPair)).joined(separator: "\n")
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Compare & Sync Folders").font(.title3.bold())
-            Text("This Mac: \(localRoot.path)\nServer: \(remoteRoot)")
+            Text(isLocalPair ? "Left: \(localRoot.path)\nRight: \(target.label)"
+                 : "This Mac: \(localRoot.path)\nServer: \(target.label)")
                 .font(.callout)
                 .textSelection(.enabled)
             HStack {
@@ -66,15 +67,16 @@ struct FolderSyncView: View {
             }
             HStack(spacing: 16) {
                 Picker("Direction", selection: $direction) {
-                    Text("Upload: this Mac → server").tag(FolderSync.Direction.upload)
-                    Text("Download: server → this Mac").tag(FolderSync.Direction.download)
+                    Text(isLocalPair ? "Left → right" : "Upload: this Mac → server").tag(FolderSync.Direction.upload)
+                    Text(isLocalPair ? "Right → left" : "Download: server → this Mac").tag(FolderSync.Direction.download)
                     Text("Both ways: the newer file wins").tag(FolderSync.Direction.both)
                 }
                 .labelsHidden()
                 .frame(width: 280)
                 Toggle("Also delete what the source does not have", isOn: $deleteExtra)
                     .disabled(direction == .both)
-                    .help("Server items go to the server trash (Undo brings them back); local items go to the Trash.")
+                    .help(isLocalPair ? "Deleted items go to the Trash."
+                          : "Server items go to the server trash (Undo brings them back); local items go to the Trash.")
                 Toggle("Show identical items", isOn: $showAll)
             }
             List {
@@ -112,9 +114,20 @@ struct FolderSyncView: View {
                 onRun(plan, FolderSync.parseExclude(excludeText))
             }
         } message: {
-            Text((plan.summary + (plan.replaced > 0 ? ["Replaced files cannot be brought back with Undo."] : []))
+            Text((plan.summary(localPair: isLocalPair) + (plan.replaced > 0 ? ["Replaced files cannot be brought back with Undo."] : []))
                 .joined(separator: "\n"))
         }
+    }
+
+    private var isLocalPair: Bool {
+        if case .local = target { return true }
+        return false
+    }
+
+    /// "status · here: … · server: …", or left and right for two local folders.
+    private func details(_ row: FolderSync.Row) -> String {
+        let (here, there) = isLocalPair ? ("left", "right") : ("here", "server")
+        return "\(row.status.label) · \(here): \(Self.sideText(row.local)) · \(there): \(Self.sideText(row.remote))"
     }
 
     private func rowView(_ item: Visible) -> some View {
@@ -126,13 +139,13 @@ struct FolderSyncView: View {
                 Text(item.row.isDirectory ? item.row.path + "/" : item.row.path)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text("\(item.row.status.label) · here: \(Self.sideText(item.row.local)) · server: \(Self.sideText(item.row.remote))")
+                Text(details(item.row))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer()
-            Text(item.action.description).font(.caption)
+            Text(item.action.description(localPair: isLocalPair)).font(.caption)
         }
         .opacity(item.action.isQuiet ? 0.55 : 1)
     }
@@ -153,14 +166,21 @@ struct FolderSyncView: View {
         complete = false
         let exclude = FolderSync.parseExclude(excludeText)
         let localRoot = localRoot
-        let remoteRoot = remoteRoot
-        let session = session
+        let target = target
         Task {
             do {
                 let local = try await Task.detached {
                     try FolderSync.listLocal(localRoot, exclude: exclude, limit: FolderSync.listLimit)
                 }.value
-                let remote = try await session.listTree(remoteRoot, exclude: exclude, limit: FolderSync.listLimit)
+                let remote: ([TreeEntry], Bool)
+                switch target {
+                case .server(let session, let path):
+                    remote = try await session.listTree(path, exclude: exclude, limit: FolderSync.listLimit)
+                case .local(let url):
+                    remote = try await Task.detached {
+                        try FolderSync.listLocal(url, exclude: exclude, limit: FolderSync.listLimit)
+                    }.value
+                }
                 guard current == request else { return }
                 rows = FolderSync.compare(local: local.0, remote: remote.0)
                 complete = !local.1 && !remote.1
@@ -171,6 +191,19 @@ struct FolderSyncView: View {
                 rows = []
                 status = error.localizedDescription
             }
+        }
+    }
+}
+
+/// The other side of Compare & Sync: a server folder, or a second local folder ("This Mac").
+enum FolderSyncTarget: Sendable {
+    case server(SSHSession, String)
+    case local(URL)
+
+    var label: String {
+        switch self {
+        case .server(_, let path): return path
+        case .local(let url): return url.path
         }
     }
 }
