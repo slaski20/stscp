@@ -92,4 +92,28 @@ struct PermissionsTests {
         journal.record("Nothing", [.changeMode([])])
         #expect(journal.entries.count == 1)
     }
+
+    /// A `chmod` that succeeds without changing anything, like on an SMB share, is reported.
+    @Test func chmodScriptReportsModesTheFileSystemDidNotKeep() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("stscp-chmod-script-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let bin = root.appendingPathComponent("bin")
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        try "#!/bin/sh\nexit 0\n".write(to: bin.appendingPathComponent("chmod"), atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.appendingPathComponent("chmod").path)
+        let file = root.appendingPathComponent("-a file.txt").path
+        try "x".write(toFile: file, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file)
+        let path = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+
+        let real = try await ProcessRunner.run(executable: "/bin/sh", arguments: [
+            "-c", FilePermissions.chmodScript, "sh", FilePermissions.chmodArgument(0o600), file])
+        #expect(real.stdout == "o\n")
+        let fake = try await ProcessRunner.run(executable: "/usr/bin/env", arguments: [
+            "PATH=\(bin.path):\(path)", "/bin/sh", "-c", FilePermissions.chmodScript, "sh",
+            FilePermissions.chmodArgument(0o640), file, FilePermissions.chmodArgument(0o600), file])
+        #expect(fake.stdout == "n 600\no\n")
+        #expect(FilePermissions.notKeptMessage("600").contains("still 600"))
+    }
 }

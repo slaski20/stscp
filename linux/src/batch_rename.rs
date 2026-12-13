@@ -244,10 +244,14 @@ pub fn suggest(
     paths: &[String],
     language: &str,
 ) -> Result<crate::llm::ToolAnswer<HashMap<String, String>>, String> {
-    let list: Vec<String> = paths.iter().enumerate().map(|(i, p)| format!("{}. {}", i + 1, remote_path::name(p))).collect();
+    let list: Vec<String> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("{}. {}", i + 1, crate::untrusted::clean_name(&remote_path::name(p))))
+        .collect();
     let prompt = format!(
         "Items:\n{}\n\nRequest: {}\n\nUser's locale: {language}",
-        list.join("\n"),
+        crate::untrusted::block("item names", &list.join("\n")),
         request.trim()
     );
     crate::llm::call_tool(model, SUGGEST_PROMPT, &suggest_tool(), &prompt, "low", |input| check_suggestions(input, paths))

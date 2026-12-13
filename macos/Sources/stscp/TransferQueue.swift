@@ -14,6 +14,34 @@ enum TransferState: Equatable {
     case running(progress: Double?)
     case completed
     case failed(String)
+    /// Stopped by the user; a partial copy may remain at the destination, the source is kept.
+    case cancelled
+
+    /// Queued or running.
+    var isActive: Bool {
+        switch self {
+        case .queued, .running: return true
+        case .completed, .failed, .cancelled: return false
+        }
+    }
+}
+
+/// Set once when a transfer is cancelled; read from the copying thread of local copies.
+final class CancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set() {
+        lock.lock()
+        value = true
+        lock.unlock()
+    }
 }
 
 @MainActor
@@ -23,18 +51,42 @@ final class TransferTask: Identifiable, ObservableObject {
     let name: String
     /// A move removes the source after the copy has been verified.
     let isMove: Bool
-    @Published var state: TransferState = .queued
+    /// Change it with `setState`: a cancelled transfer stays cancelled.
+    @Published private(set) var state: TransferState = .queued {
+        didSet { onStateChange?() }
+    }
+    /// Lets the queue refresh its counts (done, failed, …) when a task changes.
+    var onStateChange: (() -> Void)?
     /// A copy from the connected server to another one: the target's name.
     var relayTo: String?
+    /// A copy between two local panels ("This Mac" on the right).
+    var isLocal = false
     /// Shown after “Done”, e.g. “SHA-256 ✓” or “old version kept”.
     @Published var notes: [String] = []
 
-    /// Done or failed.
-    var isFinished: Bool {
-        switch state {
-        case .completed, .failed: return true
-        case .queued, .running: return false
-        }
+    /// The running job, cancelled with the transfer; its processes are ended (`ProcessRunner`).
+    var job: Task<Void, Never>?
+    let cancelFlag = CancelFlag()
+
+    /// Done, failed or cancelled.
+    var isFinished: Bool { !state.isActive }
+
+    var isCancelled: Bool { state == .cancelled }
+
+    /// A cancelled transfer stays cancelled, whatever its interrupted steps report afterwards.
+    func setState(_ newState: TransferState) {
+        guard state != .cancelled else { return }
+        state = newState
+    }
+
+    /// Stops a queued or running transfer; finished ones stay as they are. Returns whether it did.
+    @discardableResult
+    func cancel() -> Bool {
+        guard state.isActive else { return false }
+        state = .cancelled
+        cancelFlag.set()
+        job?.cancel()
+        return true
     }
 
     func updateProgress(_ progress: Double) {
@@ -73,7 +125,7 @@ final class TransferQueue: ObservableObject {
     /// Told about every saved version (session, path, version), so the window can log it for Undo.
     var onOverwrite: ((SSHSession, String, String) -> Void)?
 
-    private var pendingWork: [() async -> Void] = []
+    private var pendingWork: [(task: TransferTask, work: () async -> Void)] = []
     private var runningCount = 0
 
     init(maxConcurrent: Int = TransferSettings.defaultParallelTransfers) {
@@ -88,13 +140,14 @@ final class TransferQueue: ObservableObject {
                        completion: @escaping () -> Void) -> TransferTask {
         let totalBytes = isDirectory ? nil : localFileSize(localURL)
         let task = TransferTask(direction: .upload, name: localURL.lastPathComponent, isMove: moveSource)
-        tasks.append(task)
+        add(task)
         let record = TransferRecord(direction: .upload, local: localURL.path, remote: remotePath, isDirectory: isDirectory,
                                     bytes: totalBytes, compressed: compress, isMove: moveSource)
 
-        enqueue { [task] in
+        enqueue(task) { [task] in
+            guard !task.isCancelled else { return }
             let started = Date()
-            task.state = .running(progress: totalBytes != nil ? 0 : nil)
+            task.setState(.running(progress: totalBytes != nil ? 0 : nil))
             // The file about to be replaced is kept as a version, so the overwrite can be undone.
             if !isDirectory, self.keepVersions {
                 do {
@@ -103,8 +156,9 @@ final class TransferQueue: ObservableObject {
                         self.onOverwrite?(session, remotePath, version)
                     }
                 } catch {
-                    task.state = .failed("\(error.localizedDescription) Nothing was uploaded. "
-                        + "(Settings > Keep versions of replaced server files)")
+                    if task.isCancelled { completion(); return }
+                    task.setState(.failed("\(error.localizedDescription) Nothing was uploaded. "
+                        + "(Settings > Keep versions of replaced server files)"))
                     self.remember(record, task: task, started: started)
                     return
                 }
@@ -128,12 +182,17 @@ final class TransferQueue: ObservableObject {
                                          compress: compress, exclude: exclude)
             } catch {
                 pollTask?.cancel()
-                task.state = .failed(error.localizedDescription)
+                if task.isCancelled { completion(); return }
+                task.setState(.failed(error.localizedDescription))
                 self.remember(record, task: task, started: started)
                 return
             }
             pollTask?.cancel()
-            if !isDirectory, !(await self.verifyCopy(task, session: session, localURL: localURL, remotePath: remotePath)) {
+            if task.isCancelled { completion(); return }
+            let trusted = isDirectory
+                ? true : await self.verifyCopy(task, session: session, localURL: localURL, remotePath: remotePath)
+            if task.isCancelled { completion(); return }
+            if !trusted {
                 self.remember(record, task: task, started: started)
                 completion()
                 return
@@ -162,13 +221,14 @@ final class TransferQueue: ObservableObject {
                          completion: @escaping () -> Void) {
         let totalBytes = isDirectory ? nil : remoteSize
         let task = TransferTask(direction: .download, name: localURL.lastPathComponent, isMove: moveSource)
-        tasks.append(task)
+        add(task)
         let record = TransferRecord(direction: .download, local: localURL.path, remote: remotePath, isDirectory: isDirectory,
                                     bytes: totalBytes, compressed: compress, isMove: moveSource)
 
-        enqueue { [task] in
+        enqueue(task) { [task] in
+            guard !task.isCancelled else { return }
             let started = Date()
-            task.state = .running(progress: totalBytes != nil ? 0 : nil)
+            task.setState(.running(progress: totalBytes != nil ? 0 : nil))
 
             let pollTask = totalBytes.map { total in
                 Task { [weak task] in
@@ -188,12 +248,17 @@ final class TransferQueue: ObservableObject {
                                            compress: compress, exclude: exclude)
             } catch {
                 pollTask?.cancel()
-                task.state = .failed(error.localizedDescription)
+                if task.isCancelled { completion(); return }
+                task.setState(.failed(error.localizedDescription))
                 self.remember(record, task: task, started: started)
                 return
             }
             pollTask?.cancel()
-            if !isDirectory, !(await self.verifyCopy(task, session: session, localURL: localURL, remotePath: remotePath)) {
+            if task.isCancelled { completion(); return }
+            let trusted = isDirectory
+                ? true : await self.verifyCopy(task, session: session, localURL: localURL, remotePath: remotePath)
+            if task.isCancelled { completion(); return }
+            if !trusted {
                 self.remember(record, task: task, started: started)
                 completion()
                 return
@@ -226,13 +291,15 @@ final class TransferQueue: ObservableObject {
                       completion: @escaping (String?) -> Void = { _ in }) -> TransferTask {
         let task = TransferTask(direction: .upload, name: RemotePath.name(sourcePath))
         task.relayTo = targetName
-        tasks.append(task)
-        enqueue { [task] in
-            task.state = .running(progress: nil)
+        add(task)
+        enqueue(task) { [task] in
+            guard !task.isCancelled else { completion("Cancelled."); return }
+            task.setState(.running(progress: nil))
             do {
                 try await source.relay(sourcePath, to: target, folder: targetFolder, compress: compress)
             } catch {
-                task.state = .failed(error.localizedDescription)
+                if task.isCancelled { completion("Cancelled."); return }
+                task.setState(.failed(error.localizedDescription))
                 completion(error.localizedDescription)
                 return
             }
@@ -242,16 +309,86 @@ final class TransferQueue: ObservableObject {
                     let a = try await source.sha256(of: sourcePath)
                     let b = try await target.sha256(of: copy)
                     if let a, let b {
-                        if a == b { task.notes.append("SHA-256 ✓") } else { task.state = .failed(Self.mismatch) }
+                        if a == b { task.notes.append("SHA-256 ✓") } else { task.setState(.failed(Self.mismatch)) }
                     } else {
                         task.notes.append("not verified: no sha256sum on a server")
                     }
                 } catch {
-                    task.state = .failed("Copied, but the copy could not be verified: \(error.localizedDescription)")
+                    task.setState(.failed("Copied, but the copy could not be verified: \(error.localizedDescription)"))
+                }
+            }
+            if task.isCancelled { completion("Cancelled."); return }
+            self.finish(task)
+            if case .failed(let message) = task.state { completion(message) } else { completion(nil) }
+        }
+        return task
+    }
+
+    /// Copies between two local panels (see `LocalCopy`): folders are merged, existing files
+    /// replaced. A move within one volume is a rename; otherwise the source goes to the Trash once
+    /// the copy is verified. Local copies are not part of the server activity history.
+    @discardableResult
+    func enqueueLocalCopy(from source: URL, to destination: URL, isDirectory: Bool, moveSource: Bool = false,
+                          exclude: [String] = [], completion: @escaping () -> Void) -> TransferTask {
+        let task = TransferTask(direction: .download, name: source.lastPathComponent, isMove: moveSource)
+        task.isLocal = true
+        add(task)
+        let totalBytes = isDirectory ? nil : localFileSize(source)
+        enqueue(task) { [task] in
+            guard !task.isCancelled else { return }
+            task.setState(.running(progress: nil))
+            if moveSource {
+                let renamed = await Task.detached { LocalCopy.renameIfPossible(from: source, to: destination) }.value
+                if renamed {
+                    self.finish(task)
+                    completion()
+                    return
+                }
+            }
+            do {
+                let flag = task.cancelFlag
+                try await Task.detached {
+                    try LocalCopy.copy(from: source, to: destination, exclude: exclude, isCancelled: { flag.isSet })
+                }.value
+            } catch {
+                if task.isCancelled { completion(); return }
+                task.setState(.failed(Self.describe(error)))
+                completion()
+                return
+            }
+            if !isDirectory, self.verifyTransfers {
+                do {
+                    let original = try await Self.localSHA256(source)
+                    let copy = try await Self.localSHA256(destination)
+                    if task.isCancelled { completion(); return }
+                    guard original == copy else {
+                        task.setState(.failed(Self.mismatch))
+                        completion()
+                        return
+                    }
+                    task.notes.append("SHA-256 ✓")
+                } catch {
+                    if task.isCancelled { completion(); return }
+                    task.setState(.failed("Copied, but the copy could not be verified: \(Self.describe(error))"))
+                    completion()
+                    return
+                }
+            }
+            if task.isCancelled { completion(); return }
+            if moveSource {
+                let verified: Bool
+                if isDirectory {
+                    var isFolder: ObjCBool = false
+                    verified = FileManager.default.fileExists(atPath: destination.path, isDirectory: &isFolder) && isFolder.boolValue
+                } else {
+                    verified = totalBytes != nil && self.localFileSize(destination) == totalBytes
+                }
+                await self.removeSource(of: task, verified: verified) {
+                    try FileManager.default.trashItem(at: source, resultingItemURL: nil)
                 }
             }
             self.finish(task)
-            if case .failed(let message) = task.state { completion(message) } else { completion(nil) }
+            completion()
         }
         return task
     }
@@ -286,10 +423,10 @@ final class TransferQueue: ObservableObject {
                 task.notes.append("SHA-256 ✓")
                 return true
             }
-            task.state = .failed(Self.mismatch)
+            task.setState(.failed(Self.mismatch))
             return false
         } catch {
-            task.state = .failed("Copied, but the copy could not be verified: \(error.localizedDescription)")
+            task.setState(.failed("Copied, but the copy could not be verified: \(error.localizedDescription)"))
             return false
         }
     }
@@ -297,13 +434,13 @@ final class TransferQueue: ObservableObject {
     /// Never removes a source whose copy could not be confirmed.
     private func removeSource(of task: TransferTask, verified: Bool, remove: () async throws -> Void) async {
         guard verified else {
-            task.state = .failed("Copied, but the copy could not be verified. The source was kept.")
+            task.setState(.failed("Copied, but the copy could not be verified. The source was kept."))
             return
         }
         do {
             try await remove()
         } catch {
-            task.state = .failed("Copied, but the source could not be removed: \(Self.describe(error))")
+            task.setState(.failed("Copied, but the source could not be removed: \(Self.describe(error))"))
         }
     }
 
@@ -344,17 +481,22 @@ final class TransferQueue: ObservableObject {
 
     private func finish(_ task: TransferTask) {
         if case .failed = task.state { return }
-        task.state = .completed
+        task.setState(.completed)
     }
 
-    /// Removes done and failed transfers; queued and running ones stay. An empty queue hides the panel.
+    /// Removes done, failed and cancelled transfers; queued and running ones stay. An empty queue hides the panel.
     func clearFinished() {
-        tasks.removeAll {
-            switch $0.state {
-            case .completed, .failed: return true
-            case .queued, .running: return false
-            }
-        }
+        tasks.removeAll { !$0.state.isActive }
+    }
+
+    /// Cancels one queued or running transfer.
+    func cancel(_ task: TransferTask) {
+        task.cancel()
+    }
+
+    /// Cancels every queued and running transfer.
+    func cancelAll() {
+        for task in tasks { task.cancel() }
     }
 
     private func localFileSize(_ url: URL) -> Int64? {
@@ -362,17 +504,24 @@ final class TransferQueue: ObservableObject {
         return (attributes[.size] as? NSNumber)?.int64Value
     }
 
-    private func enqueue(_ work: @escaping () async -> Void) {
-        pendingWork.append(work)
+    private func add(_ task: TransferTask) {
+        task.onStateChange = { [weak self] in self?.objectWillChange.send() }
+        tasks.append(task)
+    }
+
+    private func enqueue(_ task: TransferTask, _ work: @escaping () async -> Void) {
+        pendingWork.append((task, work))
         processNext()
     }
 
     private func processNext() {
         while runningCount < max(1, maxConcurrent), !pendingWork.isEmpty {
             runningCount += 1
-            let work = pendingWork.removeFirst()
-            Task {
-                await work()
+            let (task, work) = pendingWork.removeFirst()
+            // Cancelling the transfer cancels this Task, which ends its scp/ssh (`ProcessRunner`).
+            task.job = Task {
+                await ProcessRunner.$endsOnCancel.withValue(true) { await work() }
+                task.job = nil
                 runningCount -= 1
                 processNext()
             }

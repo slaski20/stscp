@@ -38,6 +38,9 @@ pub struct Column<T> {
 
 type Callback<A> = RefCell<Option<Box<dyn Fn(A)>>>;
 
+/// Turns a row into the token a drag carries.
+type MakeDragToken<T> = Box<dyn Fn(&T) -> Option<String>>;
+
 pub struct FileList<T: Row> {
     pub view: gtk::ColumnView,
     pub scrolled: gtk::ScrolledWindow,
@@ -51,7 +54,7 @@ pub struct FileList<T: Row> {
     on_sort: Callback<SortOrder>,
     /// Set by the sorter of the column GTK consults first; see `sort_order`.
     sort_probe: Rc<Cell<Option<SortKey>>>,
-    drag_token: RefCell<Option<Box<dyn Fn(&T) -> Option<String>>>>,
+    drag_token: RefCell<Option<MakeDragToken<T>>>,
 }
 
 impl<T: Row> FileList<T> {

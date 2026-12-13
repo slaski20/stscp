@@ -121,7 +121,8 @@ struct TerminalSettingsSection: View {
                 Button("Choose…") { settings.chooseTerminal() }
             }
         } header: {
-            Text("Terminal for Open Terminal (⌥⌘T)")
+            SettingsCardHeader(title: "Terminal for Open Terminal (⌥⌘T)",
+                               symbol: "terminal.fill", color: .gray)
         }
     }
 

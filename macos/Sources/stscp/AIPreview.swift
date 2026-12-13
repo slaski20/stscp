@@ -70,39 +70,9 @@ enum AIPreview {
         var errorDescription: String? { message }
     }
 
-    static let secretKeys = ["password", "passwd", "passphrase", "secret", "token", "api_key", "apikey", "api-key",
-                             "private_key", "credential", "auth_key"]
-
-    /// `password=x`, `api_key: "x"` inside a longer line, e.g. a log line or a URL query.
-    private static let inlineSecret: NSRegularExpression = {
-        let keys = secretKeys.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
-        let pattern = #"([\w.-]*(?:"# + keys + #")[\w.-]*["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&"']+)"#
-        // The pattern is fixed, so it always compiles.
-        return try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
-    }()
-
-    /// Replaces the value of `key = value` / `key: value` lines whose key names a secret, and of
-    /// such pairs inside longer lines (logs, URLs).
+    /// Hides secret values (settings named like secrets, tokens, private key blocks); see `Secrets`.
     static func redact(_ text: String) -> (text: String, hidden: Int) {
-        var hidden = 0
-        let lines = text.components(separatedBy: "\n").map { line -> String in
-            guard let at = line.firstIndex(where: { $0 == "=" || $0 == ":" }) else { return line }
-            let key = line[..<at].trimmingCharacters(in: .whitespaces)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'")).lowercased()
-            let value = line[line.index(after: at)...].trimmingCharacters(in: .whitespaces)
-            let looksLikeKey = (!key.isEmpty && key.utf8.count <= 60 && !key.contains(where: \.isWhitespace))
-                || key.hasPrefix("export ") || key.hasPrefix("set ")
-            if looksLikeKey, !value.isEmpty, secretKeys.contains(where: { key.contains($0) }) {
-                hidden += 1
-                return String(line[...at]) + " [hidden by stscp]"
-            }
-            let range = NSRange(line.startIndex..., in: line)
-            let found = inlineSecret.numberOfMatches(in: line, range: range)
-            guard found > 0 else { return line }
-            hidden += found
-            return inlineSecret.stringByReplacingMatches(in: line, range: range, withTemplate: "$1[hidden by stscp]")
-        }
-        return (lines.joined(separator: "\n"), hidden)
+        Secrets.redact(text)
     }
 
     /// Checks raw text read from a file of `size` bytes and trims a cut-off line at the cut.
@@ -215,7 +185,7 @@ enum AIPreview {
         case (true, true): part = "only the last \(kilobytes(sample.text)) KB"
         case (true, false): part = "only the first \(kilobytes(sample.text)) KB"
         }
-        return "\(sample.label) (\(sample.size) bytes; \(part)):\n<<<\n\(sample.text)\n>>>"
+        return Untrusted.block(source: "\(sample.label) (\(sample.size) bytes; \(part))", sample.text)
     }
 
     /// The question sent with the kind's system prompt; secrets are already hidden.

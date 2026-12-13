@@ -14,9 +14,18 @@ struct LocalPanelView: View {
     /// Opens the Permissions dialog for the selection (chmod).
     let onPermissions: () -> Void
     let onDropDownload: (RemoteDragPayload) -> Bool
+    /// "This Mac" in the right panel: the other panel is local too, so transfers are local copies.
+    var title = "Local"
+    var otherIsLocal = false
+    /// Rows dragged from the other local panel; nil when the other panel is a server.
+    var onDropLocal: (([LocalDragPayload.Entry]) -> Bool)?
+    /// Shows a server in this panel again (right panel in "This Mac" mode only).
+    var onShowServer: (() -> Void)?
 
     @State private var isDropTargeted = false
     @State private var pathFieldText = ""
+    /// Free bytes on the disk of the current folder, for the status line.
+    @State private var freeBytes: Int64?
 
     private let sizeFormatter = ByteCountFormatter()
     private let dateFormatter: DateFormatter = {
@@ -32,19 +41,26 @@ struct LocalPanelView: View {
 
     var body: some View {
         DropTargetContainer(
-            acceptedTypes: [NSPasteboard.PasteboardType(UTType.stscpRemotePayload.identifier)],
+            acceptedTypes: [NSPasteboard.PasteboardType(UTType.stscpRemotePayload.identifier)]
+                + (onDropLocal != nil ? [NSPasteboard.PasteboardType(UTType.stscpLocalPayload.identifier)] : []),
             onEntered: { isDropTargeted = true },
             onExited: { isDropTargeted = false },
             onPerform: { pasteboard in handleDrop(pasteboard) }
         ) {
             VStack(spacing: 0) {
                 header
-                Divider()
+                    .background(isActive ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.025))
+                Rectangle()
+                    .fill(isActive ? Color.accentColor : Color(nsColor: .separatorColor))
+                    .frame(height: isActive ? 2 : 1)
                 columnHeader
                 Divider()
                 fileList
+                Divider()
+                statusBar
             }
-            .background(isActive ? Color.accentColor.opacity(0.06) : Color.clear)
+            .task(id: model.currentURL) { freeBytes = Self.freeSpace(at: model.currentURL) }
+            .background(isActive ? Color.accentColor.opacity(0.02) : Color.clear)
             .overlay(isDropTargeted ? Color.accentColor.opacity(0.12) : Color.clear)
             .border(isDropTargeted ? Color.accentColor : Color.clear, width: 2)
             .contentShape(Rectangle())
@@ -61,6 +77,15 @@ struct LocalPanelView: View {
     }
 
     private func handleDrop(_ pasteboard: NSPasteboard) -> Bool {
+        if let onDropLocal,
+           let payload = InternalDrag.payload(LocalDragPayload.self, uti: .stscpLocalPayload, from: pasteboard) {
+            // Rows dropped back onto their own folder stay where they are.
+            let folder = model.currentURL.standardizedFileURL.path
+            let entries = payload.entries.filter {
+                URL(fileURLWithPath: $0.path).deletingLastPathComponent().standardizedFileURL.path != folder
+            }
+            return !entries.isEmpty && onDropLocal(entries)
+        }
         guard let payload = InternalDrag.payload(RemoteDragPayload.self, uti: .stscpRemotePayload, from: pasteboard),
               !payload.entries.isEmpty else { return false }
         return onDropDownload(payload)
@@ -72,12 +97,12 @@ struct LocalPanelView: View {
                 Image(systemName: "desktopcomputer")
                     .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
 
-                Text("Local")
+                Text(title)
                     .font(.headline)
 
                 TextField("Path", text: $pathFieldText, onCommit: navigateToTypedPath)
                     .textFieldStyle(.plain)
-                    .font(.callout)
+                    .font(.system(.callout, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .onAppear { pathFieldText = model.currentURL.path }
@@ -92,6 +117,16 @@ struct LocalPanelView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Refresh")
+
+                if let onShowServer {
+                    Button {
+                        onShowServer()
+                    } label: {
+                        Image(systemName: "server.rack")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Show a server in this panel again (⌘⇧L)")
+                }
             }
 
             HStack(spacing: 8) {
@@ -122,6 +157,30 @@ struct LocalPanelView: View {
         .font(.caption)
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
+    }
+
+    /// Items, selection and free space (see `PanelStatus`).
+    private var statusBar: some View {
+        let selected = model.selectedItems.map { (isDirectory: $0.isDirectory, size: $0.size) }
+        let totals = PanelStatus.selectionTotals(selected)
+        let count = model.visibleItems.filter { !$0.isParentNavigation }.count
+        let text = PanelStatus.summary(items: count, selected: totals.count, selectedBytes: totals.bytes, free: freeBytes,
+                                       size: { sizeFormatter.string(fromByteCount: $0) })
+        return Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 3)
+            .background(Color.primary.opacity(0.025))
+    }
+
+    private static func freeSpace(at url: URL) -> Int64? {
+        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 { return important }
+        return values?.volumeAvailableCapacity.map { Int64($0) }
     }
 
     private var fileList: some View {
@@ -180,14 +239,18 @@ struct LocalPanelView: View {
         )
         .contextMenu {
             Button("Open") { open(item) }
-            Button("Copy to Remote") { transferSelection(move: false) }
-            Button("Move to Remote") { transferSelection(move: true) }
+            Button(otherIsLocal ? "Copy to Other Panel" : "Copy to Remote") { transferSelection(move: false) }
+            Button(otherIsLocal ? "Move to Other Panel" : "Move to Remote") { transferSelection(move: true) }
             Button("Reveal in Finder") { reveal(item) }
             Button("Copy Path") { copyPath(item) }
             if !item.isParentNavigation {
+                Button("Rename…") { run(.rename, on: item) }
                 Button("Permissions…") { changePermissions(item) }
                 Button("Send to Servers…") { run(.sendToServers, on: item) }
             }
+            Divider()
+            Button("New Folder…") { runInFolder(.newFolder) }
+            Button("New File…") { runInFolder(.newFile) }
             Divider()
             Button("Go to Parent") { model.goParent() }
         }
@@ -235,6 +298,12 @@ struct LocalPanelView: View {
     }
 
     /// Selects the right-clicked item (unless it is part of the selection) and runs a window command on it.
+    /// Runs a window command on this panel's folder (New Folder, New File).
+    private func runInFolder(_ action: CommanderAction) {
+        onActivate()
+        NotificationCenter.default.post(name: .commanderAction, object: action)
+    }
+
     private func run(_ action: CommanderAction, on item: LocalFileItem) {
         if !model.selection.contains(item.id) { model.selection = [item.id] }
         onActivate()
@@ -265,7 +334,7 @@ struct LocalPanelView: View {
 
     private func iconName(for item: LocalFileItem) -> String {
         if item.isParentNavigation { return "arrowshape.turn.up.left.fill" }
-        return item.isDirectory ? "folder.fill" : "doc"
+        return item.isDirectory ? "folder.fill" : FileKind.of(item.name).systemImage
     }
 
     private func sizeText(for item: LocalFileItem) -> String {

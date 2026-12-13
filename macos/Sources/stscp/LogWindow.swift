@@ -203,17 +203,18 @@ enum LogWindow {
         var parts = [
             "The user's question: \(request.trimmingCharacters(in: .whitespacesAndNewlines))",
             "Window (server clock): \(query.window)",
-            "Log files in \(query.folder) changed since then (\(files.count)):\n\(files.joined(separator: "\n"))",
+            "Log files in \(Untrusted.cleanName(query.folder)) changed since then (\(files.count)):\n"
+                + Untrusted.block(source: "file list", files.map(Untrusted.cleanName).joined(separator: "\n")),
         ]
         for fragment in fragments {
             let text = AIPreview.redact(fragment.text).text
             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                parts.append("\(fragment.path): no lines in the window.")
+                parts.append("\(Untrusted.cleanName(fragment.path)): no lines in the window.")
             } else {
                 let cut = fragment.truncated ? " (cut; more lines matched)" : ""
                 var body = text
                 while body.hasSuffix("\n") { body.removeLast() }
-                parts.append("\(fragment.path)\(cut):\n<<<\n\(body)\n>>>")
+                parts.append(Untrusted.block(source: "lines of \(fragment.path)\(cut)", body))
             }
         }
         parts.append("Reply in the user's language (locale \(language)).")

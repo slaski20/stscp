@@ -8,12 +8,20 @@ enum SSHError: LocalizedError {
     case connectionFailed(String)
     case commandFailed(String)
     case notConnected
+    /// The server's key is not in `known_hosts` yet; nothing was sent to it.
+    case hostKeyUnknown(PendingHostKey)
+    /// The server's key differs from the one in `known_hosts`.
+    case hostKeyChanged(String)
 
     var errorDescription: String? {
         switch self {
         case .connectionFailed(let message): return "Connection failed: \(message)"
         case .commandFailed(let message): return message
         case .notConnected: return "Not connected to a remote site."
+        case .hostKeyUnknown(let pending):
+            return "The host key of \(pending.site) is not known yet (\(pending.fingerprints.joined(separator: ", "))). "
+                + "Connect to it once from the Site Manager to check and trust the key."
+        case .hostKeyChanged(let message): return "Connection refused: \(message)"
         }
     }
 }
@@ -137,7 +145,54 @@ private final class PipelineCollector: @unchecked Sendable {
     }
 }
 
+/// Ends the processes of a cancelled transfer with SIGTERM (see `ProcessRunner.endsOnCancel`).
+final class ProcessCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var processes: [Process] = []
+
+    /// Call right after `run()`; a process started after cancellation is ended at once.
+    func started(_ process: Process) {
+        lock.lock()
+        guard !cancelled else {
+            lock.unlock()
+            process.terminate()
+            return
+        }
+        processes.append(process)
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let running = processes
+        processes = []
+        lock.unlock()
+        for process in running where process.isRunning {
+            process.terminate()
+        }
+    }
+}
+
 enum ProcessRunner {
+    /// Set by the transfer queue: cancelling such a task ends the processes it started and
+    /// throws `CancellationError`. Elsewhere a cancelled task still lets its process finish.
+    @TaskLocal static var endsOnCancel = false
+
+    private static func cancellable<T: Sendable>(_ body: (ProcessCancellation?) async throws -> T) async throws -> T {
+        guard endsOnCancel else { return try await body(nil) }
+        try Task.checkCancellation()
+        let cancellation = ProcessCancellation()
+        let value = try await withTaskCancellationHandler {
+            try await body(cancellation)
+        } onCancel: {
+            cancellation.cancel()
+        }
+        try Task.checkCancellation()
+        return value
+    }
+
     /// Runs `producer | consumer` without a shell, so no argument is ever re-parsed, and reports
     /// both exit statuses (a shell pipeline would hide the producer's failure).
     /// `consumerEnvironment` replaces `environment` for the consumer: a server-to-server copy runs
@@ -145,7 +200,7 @@ enum ProcessRunner {
     static func runPipeline(_ producer: PipelineStage, into consumer: PipelineStage,
                             environment: [String: String] = [:],
                             consumerEnvironment: [String: String]? = nil) async throws -> (ProcessResult, ProcessResult) {
-        try await withCheckedThrowingContinuation { continuation in
+        try await cancellable { cancellation in try await withCheckedThrowingContinuation { continuation in
             let collector = PipelineCollector(continuation)
             let first = Process()
             let second = Process()
@@ -192,6 +247,7 @@ enum ProcessRunner {
 
             do {
                 try second.run()
+                cancellation?.started(second)
             } catch {
                 handles.forEach { $0.readabilityHandler = nil }
                 continuation.resume(throwing: error)
@@ -199,6 +255,7 @@ enum ProcessRunner {
             }
             do {
                 try first.run()
+                cancellation?.started(first)
             } catch {
                 // The consumer is already waiting for input: end it instead of leaving it blocked.
                 firstErr.fileHandleForReading.readabilityHandler = nil
@@ -206,11 +263,11 @@ enum ProcessRunner {
                 second.terminate()
                 collector.finish(0, ProcessResult(exitCode: 127, stdout: "", stderr: error.localizedDescription))
             }
-        }
+        } }
     }
 
     static func run(executable: String, arguments: [String], environment: [String: String] = [:]) async throws -> ProcessResult {
-        try await withCheckedThrowingContinuation { continuation in
+        try await cancellable { cancellation in try await withCheckedThrowingContinuation { continuation in
             let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = arguments
@@ -242,12 +299,13 @@ enum ProcessRunner {
 
             do {
                 try process.run()
+                cancellation?.started(process)
             } catch {
                 stdoutPipe.fileHandleForReading.readabilityHandler = nil
                 stderrPipe.fileHandleForReading.readabilityHandler = nil
                 continuation.resume(throwing: error)
             }
-        }
+        } }
     }
 }
 
@@ -264,7 +322,11 @@ actor SSHSession {
     private let runPipeline: @Sendable (PipelineStage, [String: String], PipelineStage, [String: String]) async throws
         -> (ProcessResult, ProcessResult)
 
+    /// Probe the host key before connecting (off for stubbed test sessions).
+    private let verifyHostKeys: Bool
+
     init() {
+        self.verifyHostKeys = true
         self.run = { try await ProcessRunner.run(executable: $0, arguments: $1, environment: $2) }
         self.runPipeline = { try await ProcessRunner.runPipeline($0, into: $2, environment: $1, consumerEnvironment: $3) }
     }
@@ -276,7 +338,9 @@ actor SSHSession {
     }
 
     /// Test seam that also receives the extra environment (used for password authentication).
-    init(runWithEnvironment: @escaping @Sendable (String, [String], [String: String]) async throws -> ProcessResult) {
+    init(runWithEnvironment: @escaping @Sendable (String, [String], [String: String]) async throws -> ProcessResult,
+         verifyHostKeys: Bool = false) {
+        self.verifyHostKeys = verifyHostKeys
         self.run = runWithEnvironment
         self.runPipeline = { producer, producerEnvironment, consumer, consumerEnvironment in
             (try await runWithEnvironment(producer.executable, producer.arguments, producerEnvironment),
@@ -297,15 +361,25 @@ actor SSHSession {
         }
         let attempt = UUID()
         connectionAttempt = attempt
+        // When the probe could not tell whether the key is known, ssh itself must refuse an
+        // unknown one: `accept-new` would trust it without the fingerprint question.
+        let sshMustVerify = verifyHostKeys ? try await checkHostKey(profile, password: password) : false
+        var masterProfile = profile
+        if sshMustVerify { masterProfile.strictHostKey = true }
         // A fresh, short socket path prevents edited sites and separate windows from
         // reusing another connection's credentials or terminating each other's master.
         let path = "/tmp/stscp-\(UUID().uuidString).sock"
 
-        let args = commonControlArgs(for: profile, controlPath: path, password: password)
+        let args = commonControlArgs(for: masterProfile, controlPath: path, password: password)
             + ["-p", String(profile.port), "-f", "-N", "-M", "-o", "ConnectTimeout=15", destination(for: profile)]
 
         let result = try await run("/usr/bin/ssh", args, try Self.authEnvironment(password: password))
         guard result.exitCode == 0 else {
+            switch HostKeys.classify(result) {
+            case .changed: throw SSHError.hostKeyChanged(HostKeys.changedMessage)
+            case .unknown where sshMustVerify: throw SSHError.connectionFailed(HostKeys.unverifiedMessage)
+            default: break
+            }
             let message = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             throw SSHError.connectionFailed(message.isEmpty ? "Unable to establish SSH connection." : message)
         }
@@ -355,6 +429,13 @@ actor SSHSession {
 
     func makeDirectory(_ path: String) async throws {
         try await runChecked(["/bin/mkdir", "-p", "--", path], failureMessage: "Cannot create folder.")
+    }
+
+    /// Creates an empty file; fails when anything already has that name (`set -C`, noclobber),
+    /// so an existing file is never truncated. The path is a positional argument, never shell text.
+    func createFile(_ path: String) async throws {
+        try await runChecked(["/bin/sh", "-c", "set -C; : > \"$1\"", "sh", path],
+                             failureMessage: "Cannot create \((path as NSString).lastPathComponent); the name may be taken.")
     }
 
     func remove(_ path: String, isDirectory: Bool) async throws {
@@ -514,6 +595,8 @@ actor SSHSession {
                 switch line {
                 case "o": return nil
                 case "m": return "The item no longer exists."
+                case _ where line.hasPrefix("n "):
+                    return FilePermissions.notKeptMessage(line.dropFirst(2).trimmingCharacters(in: .whitespaces))
                 default: return reason.isEmpty ? "Cannot change the permissions." : reason
                 }
             }
@@ -542,6 +625,15 @@ actor SSHSession {
         let result = try await runRemote(["/bin/sh", "-c", DiskUsage.script, "sh", path])
         guard result.exitCode == 0 else { throw failure(result, "Cannot measure \(path).") }
         return DiskUsage.parse(result.stdout, folder: path)
+    }
+
+    /// Free bytes on the disk holding `path` (`df -Pk`), with how long the command took over the
+    /// connection in milliseconds, for the panel's status line. Free is nil when `df` gives no answer.
+    func freeSpace(_ path: String) async throws -> (free: Int64?, milliseconds: Int) {
+        let started = Date()
+        let result = try await runRemote(["df", "-Pk", "--", path])
+        let milliseconds = Int(Date().timeIntervalSince(started) * 1000)
+        return (result.exitCode == 0 ? PanelStatus.parseDFAvailable(result.stdout) : nil, milliseconds)
     }
 
     /// Lists files, empty folders and temporary files below `path`, then hashes the files that
@@ -887,7 +979,7 @@ actor SSHSession {
         guard let profile, let controlPath else { throw SSHError.notConnected }
         var args = [
             "-t",
-            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", HostKeys.option(for: profile),
             "-o", "ControlMaster=no",
             "-o", "ControlPath=\(controlPath)",
             "-p", String(profile.port)
@@ -975,6 +1067,11 @@ actor SSHSession {
         return try await run("/usr/bin/ssh", args, try Self.authEnvironment(password: password))
     }
 
+    /// Runs one command through the session's runner (also the test seam).
+    func runCommand(_ executable: String, _ arguments: [String], _ environment: [String: String]) async throws -> ProcessResult {
+        try await run(executable, arguments, environment)
+    }
+
     private func destination(for profile: SiteProfile) -> String {
         "\(profile.username)@\(profile.host)"
     }
@@ -994,7 +1091,7 @@ actor SSHSession {
             : ["-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=1",
                "-o", "PreferredAuthentications=keyboard-interactive,password"]
         var args = authArgs + [
-            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", HostKeys.option(for: profile),
             // AES-GCM is hardware-accelerated on Apple Silicon and most servers, so it is usually
             // much faster than the default ChaCha20; `^` only moves it to the front, keeping the
             // default list as a fallback. It matters for the master, whose cipher all calls share.
@@ -1197,5 +1294,159 @@ struct FindQuery: Sendable, Equatable {
             (scalar.isASCII && CharacterSet.alphanumerics.contains(scalar)) || "-_./+=:,@%".unicodeScalars.contains(scalar)
         }
         return plain ? word : SSHSession.shellEscape(word)
+    }
+}
+
+// MARK: - Host keys
+
+/// A server key ssh has not seen yet, fetched so the user can compare its fingerprint.
+struct PendingHostKey: Equatable, Sendable {
+    /// `user@host:port`, for the question.
+    let site: String
+    /// E.g. `ED25519 SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s`.
+    let fingerprints: [String]
+    /// The `known_hosts` lines ssh wrote for it.
+    let entries: String
+    /// The `known_hosts` file ssh reads for this host (`ssh -G`).
+    let knownHosts: URL
+}
+
+/// Host key checks before connecting (port of the host key part of `ssh.rs`).
+enum HostKeys {
+    /// What a connection without authentication says about the server's key.
+    enum Probe: Equatable {
+        case known
+        case unknown
+        case changed
+        /// Unreachable, a jump host failed, or something else: the real connection reports it.
+        case inconclusive
+    }
+
+    static let changedMessage = "The server's host key has changed since you last connected, so stscp did not "
+        + "connect. Someone may be intercepting the connection, or the server was reinstalled or got a new key. Ask its "
+        + "administrator for the new fingerprint; if they confirm the change, remove the old key with `ssh-keygen -R <host>` "
+        + "(for another port: `ssh-keygen -R '[host]:port'`) and connect again."
+
+    static let unverifiedMessage = "stscp could not check the server's host key before connecting, and the key "
+        + "is not in known_hosts, so it did not connect. Try again; if it keeps failing, check the host, port and jump host, or "
+        + "connect once with `ssh` in a terminal to compare and save the key."
+
+    static func classify(_ result: ProcessResult) -> Probe {
+        let text = result.stderr
+        if result.exitCode == 0 { return .known }
+        if text.contains("IDENTIFICATION HAS CHANGED") || text.contains("has changed and you have requested strict checking") {
+            return .changed
+        }
+        if text.contains("host key is known for") || text.contains("Host key verification failed") { return .unknown }
+        if text.contains("Permission denied") || text.contains("Authentication failed")
+            || text.contains("Too many authentication failures") {
+            return .known
+        }
+        return .inconclusive
+    }
+
+    /// `256 SHA256:abc [host]:2222 (ED25519)` → `ED25519 SHA256:abc`.
+    static func parseFingerprints(_ output: String) -> [String] {
+        output.split(separator: "\n").compactMap { line in
+            let words = line.split(separator: " ").map(String.init)
+            guard let hash = words.first(where: { $0.hasPrefix("SHA256:") }) else { return nil }
+            if let last = words.last, last.hasPrefix("(") {
+                return "\(last.trimmingCharacters(in: CharacterSet(charactersIn: "()"))) \(hash)"
+            }
+            return hash
+        }
+    }
+
+    /// The first `userknownhostsfile` in `ssh -G` output, `~` expanded.
+    static func knownHostsFile(fromConfig output: String, home: URL) -> URL {
+        let first = output.split(separator: "\n")
+            .first(where: { $0.hasPrefix("userknownhostsfile ") })
+            .flatMap { $0.dropFirst("userknownhostsfile ".count).split(separator: " ").first.map(String.init) }
+            ?? "~/.ssh/known_hosts"
+        if first.hasPrefix("~/") { return home.appendingPathComponent(String(first.dropFirst(2))) }
+        return URL(fileURLWithPath: first)
+    }
+
+    /// Appends confirmed `known_hosts` lines, creating the folder (0700) and file (0600) if needed.
+    static func trust(_ pending: PendingHostKey) throws {
+        let fileManager = FileManager.default
+        let folder = pending.knownHosts.deletingLastPathComponent()
+        if !fileManager.fileExists(atPath: folder.path) {
+            try fileManager.createDirectory(at: folder, withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
+        }
+        let existing = (try? Data(contentsOf: pending.knownHosts)) ?? Data()
+        var text = existing.isEmpty || existing.last == UInt8(ascii: "\n") ? "" : "\n"
+        var entries = pending.entries
+        while entries.hasSuffix("\n") { entries.removeLast() }
+        text += entries + "\n"
+        if !fileManager.fileExists(atPath: pending.knownHosts.path) {
+            guard fileManager.createFile(atPath: pending.knownHosts.path, contents: Data(text.utf8),
+                                         attributes: [.posixPermissions: 0o600]) else {
+                throw SSHError.commandFailed("Cannot create \(pending.knownHosts.path).")
+            }
+            return
+        }
+        let handle = try FileHandle(forWritingTo: pending.knownHosts)
+        defer { try? handle.close() }
+        _ = try handle.seekToEnd()
+        try handle.write(contentsOf: Data(text.utf8))
+    }
+
+    /// Options that make ssh stop right after the key exchange: no authentication is tried, no
+    /// master is used or created. Placed first, they win over anything later (ssh keeps the
+    /// first value of each option).
+    static func probeArgs(_ profile: SiteProfile, first: [String]) -> [String] {
+        var args: [String] = []
+        for option in first + ["BatchMode=yes", "PubkeyAuthentication=no", "PasswordAuthentication=no",
+                               "KbdInteractiveAuthentication=no", "GSSAPIAuthentication=no",
+                               "HostbasedAuthentication=no", "ControlMaster=no", "ControlPath=none", "ConnectTimeout=15"] {
+            args += ["-o", option]
+        }
+        if let jump = profile.jump { args += ["-o", "ProxyJump=\(jump)"] }
+        return args + ["-p", String(profile.port), "\(profile.username)@\(profile.host)", "true"]
+    }
+
+    /// New keys are confirmed in the app before the first connection; strict sites never let ssh
+    /// accept one on its own.
+    static func option(for profile: SiteProfile) -> String {
+        profile.strictHostKey ? "StrictHostKeyChecking=yes" : "StrictHostKeyChecking=accept-new"
+    }
+}
+
+extension SSHSession {
+    /// Before the first connection to a host: is its key known? Unknown keys are fetched (into a
+    /// temporary file, not `known_hosts`) and thrown for confirmation. `true` means the probe could
+    /// not tell, so the connection must run with `StrictHostKeyChecking=yes`.
+    func checkHostKey(_ profile: SiteProfile, password: String?) async throws -> Bool {
+        let environment = try Self.authEnvironment(password: password)
+        let probe = try await runCommand("/usr/bin/ssh", HostKeys.probeArgs(profile, first: ["StrictHostKeyChecking=yes"]),
+                                         environment)
+        switch HostKeys.classify(probe) {
+        case .known: return false
+        case .inconclusive: return true
+        case .changed: throw SSHError.hostKeyChanged(HostKeys.changedMessage)
+        case .unknown: break
+        }
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("stscp-hostkey-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        _ = try await runCommand("/usr/bin/ssh", HostKeys.probeArgs(profile, first: [
+            "StrictHostKeyChecking=accept-new", "UserKnownHostsFile=\(temporary.path)",
+            "GlobalKnownHostsFile=/dev/null", "UpdateHostKeys=no",
+        ]), environment)
+        let entries = (try? String(contentsOf: temporary, encoding: .utf8)) ?? ""
+        guard !entries.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return true }
+        let listed = try? await runCommand("/usr/bin/ssh-keygen", ["-l", "-E", "sha256", "-f", temporary.path], [:])
+        let fingerprints = HostKeys.parseFingerprints(listed?.stdout ?? "")
+        // The key could not be read; the real connection (strict) reports why.
+        guard !fingerprints.isEmpty else { return true }
+        var configArgs = ["-G"]
+        if let jump = profile.jump { configArgs += ["-o", "ProxyJump=\(jump)"] }
+        configArgs += ["-p", String(profile.port), "\(profile.username)@\(profile.host)"]
+        let config = (try? await runCommand("/usr/bin/ssh", configArgs, [:]))?.stdout ?? ""
+        throw SSHError.hostKeyUnknown(PendingHostKey(
+            site: profile.subtitle, fingerprints: fingerprints, entries: entries,
+            knownHosts: HostKeys.knownHostsFile(fromConfig: config,
+                                                home: FileManager.default.homeDirectoryForCurrentUser)))
     }
 }

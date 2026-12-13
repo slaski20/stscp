@@ -14,6 +14,8 @@ struct BatchRenameView: View {
     let taken: [String: Set<String>]
     /// The home folder on the items' side, for the AI exclusion list.
     let home: String?
+    /// The AI setting of the server, for items there (Site Manager > AI).
+    var policy: AIPolicy = .any
     let onRename: ([BatchRename.Row]) -> Void
     let onClose: () -> Void
 
@@ -22,7 +24,7 @@ struct BatchRenameView: View {
     @State private var suggesting = false
     @State private var aiNote = ""
     @State private var aiNoteIsError = false
-    @State private var languageModel: (any LanguageModel)? = try? AssistantSettings.currentModel()
+    private var languageModel: (any LanguageModel)? { try? AssistantSettings.model(for: .suggestNames, policy: policy) }
 
     private var assistantNote: String {
         guard let languageModel else { return "Suggest Names uses the assistant; set it up in Settings." }
@@ -115,7 +117,7 @@ struct BatchRenameView: View {
             }
             Text(aiNote.isEmpty ? assistantNote : aiNote)
                 .font(.caption)
-                .foregroundStyle(aiNoteIsError ? Color.red : Color.secondary)
+                .foregroundStyle(aiNoteIsError ? Color.errorText : Color.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             switch preview {
             case .success(let rows):
@@ -137,7 +139,7 @@ struct BatchRenameView: View {
                 buttons(renamed: rows.filter(\.willRename).count, rows: rows)
             case .failure(let error):
                 Spacer()
-                Text(error.localizedDescription).foregroundStyle(.red)
+                Text(error.localizedDescription).foregroundStyle(Color.errorText)
                 Spacer()
                 buttons(renamed: 0, rows: [])
             }
@@ -149,7 +151,7 @@ struct BatchRenameView: View {
     private func newName(_ row: BatchRename.Row) -> some View {
         Group {
             if let problem = row.problem {
-                Text("\(row.newName)  (\(problem))").foregroundStyle(.red)
+                Text("\(row.newName)  (\(problem))").foregroundStyle(Color.errorText)
             } else if row.newName == row.oldName {
                 Text("unchanged").foregroundStyle(.secondary)
             } else {

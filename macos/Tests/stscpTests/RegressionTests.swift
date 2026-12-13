@@ -86,13 +86,13 @@ struct ProcessRegressionTests {
 struct ModelRegressionTests {
     @Test func progressCannotReopenTerminalTransfers() {
         let task = TransferTask(direction: .upload, name: "file")
-        task.state = .running(progress: 0)
+        task.setState(.running(progress: 0))
         task.updateProgress(0.5)
         #expect(task.state == .running(progress: 0.5))
-        task.state = .completed
+        task.setState(.completed)
         task.updateProgress(0.9)
         #expect(task.state == .completed)
-        task.state = .failed("failed")
+        task.setState(.failed("failed"))
         task.updateProgress(1)
         #expect(task.state == .failed("failed"))
     }
@@ -113,12 +113,12 @@ struct ModelRegressionTests {
         let states: [TransferState] = [.completed, .failed("Failure"), .queued, .running(progress: 0.3)]
         queue.tasks = states.map { state in
             let task = TransferTask(direction: .upload, name: "file")
-            task.state = state
+            task.setState(state)
             return task
         }
         queue.clearFinished()
         #expect(queue.tasks.map(\.state) == [.queued, .running(progress: 0.3)])
-        queue.tasks.forEach { $0.state = .failed("x") }
+        queue.tasks.forEach { $0.setState(.failed("x")) }
         queue.clearFinished()
         #expect(queue.tasks.isEmpty)
     }
@@ -136,6 +136,20 @@ struct ModelRegressionTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["example.txt"])
         #expect(model.error == nil)
         model.createFolder(named: "..")
+        #expect(model.error != nil)
+    }
+
+    @Test func localNewFileNeverOverwrites() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data("keep".utf8).write(to: folder.appendingPathComponent("a.txt"))
+        let model = LocalPanelModel(url: folder)
+        model.createFile(named: "a.txt")
+        model.createFile(named: "")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted() == ["New File.txt", "a 2.txt", "a.txt"])
+        #expect(try String(contentsOf: folder.appendingPathComponent("a.txt"), encoding: .utf8) == "keep")
+        model.createFile(named: "..")
         #expect(model.error != nil)
     }
 
@@ -184,6 +198,70 @@ struct ModelRegressionTests {
         #expect(masters.count == 2)
         let sockets = masters.compactMap { $0.1.first { $0.hasPrefix("ControlPath=") } }
         #expect(Set(sockets).count == 2)
+    }
+
+    @Test func cancelAllStopsTheRunningTransferAndSkipsTheQueuedOnes() async throws {
+        let stub = CommandStub()
+        let model = RemotePanelModel(makeSession: { SSHSession(run: { try await stub.run($0, $1) }) })
+        await model.connect(to: profile())
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let queue = TransferQueue(maxConcurrent: 1)
+        queue.verifyTransfers = false
+        queue.keepVersions = false
+        await stub.blockNextTransfer()
+        var finished = 0
+        for name in ["one", "two", "three"] {
+            let file = folder.appendingPathComponent(name)
+            try Data("x".utf8).write(to: file)
+            queue.enqueueUpload(session: model.session, localURL: file, remotePath: "/tmp/" + name,
+                                isDirectory: false, moveSource: true) { finished += 1 }
+        }
+        while !(await stub.isBlocked) { await Task.yield() }
+        queue.cancelAll()
+        #expect(queue.tasks.map(\.state) == [.cancelled, .cancelled, .cancelled])
+        // The stub ignores cancellation; a real scp is ended by ProcessRunner.
+        await stub.release()
+        while finished < 1 { await Task.yield() }
+        for _ in 0..<50 { await Task.yield() }
+        #expect(queue.tasks.map(\.state) == [.cancelled, .cancelled, .cancelled])
+        #expect(queue.history.isEmpty)
+        #expect(finished == 1)
+        let transfers = await stub.calls.filter { $0.0 == "/usr/bin/scp" }
+        #expect(transfers.count == 1)
+        // A cancelled move keeps its source.
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted() == ["one", "three", "two"])
+        #expect(!queue.tasks[0].cancel(), "finished transfers stay as they are")
+        queue.clearFinished()
+        #expect(queue.tasks.isEmpty)
+    }
+
+    @Test func cancellingATransferEndsItsProcess() async {
+        let started = Date()
+        let job = Task {
+            try await ProcessRunner.$endsOnCancel.withValue(true) {
+                try await ProcessRunner.run(executable: "/bin/sleep", arguments: ["30"])
+            }
+        }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        job.cancel()
+        let result = await job.result
+        if case .success = result { Issue.record("A cancelled process should throw") }
+        #expect(Date().timeIntervalSince(started) < 10)
+    }
+
+    @Test func transferListShowsRunningAndFailedFirst() {
+        let states: [TransferState] = [.completed, .completed, .queued, .queued, .queued,
+                                       .running(progress: nil), .failed("x")]
+        let tasks = states.map { state in
+            let task = TransferTask(direction: .upload, name: "file")
+            task.setState(state)
+            return task
+        }
+        let shown = visibleTransfers(tasks, limit: 4).map(\.state)
+        #expect(shown == [.queued, .queued, .running(progress: nil), .failed("x")])
+        #expect(transferSummary(total: 5000, done: 120, failed: 3, cancelled: 0) == "Transfers · 120 of 5000 done · 3 failed")
     }
 
     @Test func queuedTransfersNeverSwitchServers() async {

@@ -170,12 +170,13 @@ enum ActivitySummary {
     }
 
     private static func journalLine(_ journal: [OperationJournal.Entry]) -> String? {
-        var (trashed, renames, folders, modes, replaced) = (0, 0, 0, 0, 0)
+        var (trashed, renames, folders, files, modes, replaced) = (0, 0, 0, 0, 0, 0)
         for operation in journal.flatMap(\.operations) {
             switch operation {
             case .trash(let items): trashed += items.count
             case .rename: renames += 1
             case .createFolder: folders += 1
+            case .createFile: files += 1
             case .changeMode(let changes): modes += changes.count
             case .overwrite: replaced += 1
             }
@@ -184,6 +185,7 @@ enum ActivitySummary {
         if trashed > 0 { parts.append("\(plural(trashed, "item", "items")) moved to the server trash") }
         if renames > 0 { parts.append(plural(renames, "rename", "renames")) }
         if folders > 0 { parts.append(plural(folders, "new folder", "new folders")) }
+        if files > 0 { parts.append(plural(files, "new file", "new files")) }
         if modes > 0 { parts.append(plural(modes, "permission change", "permission changes")) }
         if replaced > 0 { parts.append("\(plural(replaced, "file", "files")) replaced (old versions kept)") }
         return parts.isEmpty ? nil : "Server changes: \(parts.joined(separator: ", "))."
@@ -303,7 +305,9 @@ enum ActivitySummary {
             for tip in summary.tips { text += "- \(tip.title)\n" }
         }
         let recent = records.suffix(promptTransfers)
-        if !recent.isEmpty { text += "\nTransfers (oldest first, last \(recent.count)):\n" }
+        // Paths, error messages and change titles come from file names and the server.
+        var data = ""
+        if !recent.isEmpty { data += "Transfers (oldest first, last \(recent.count)):\n" }
         for record in recent {
             let kind = record.isDirectory ? "folder" : "file"
             let verb: String
@@ -319,13 +323,20 @@ enum ActivitySummary {
             let (from, to) = record.direction == .upload
                 ? (context.local(record.local), context.remote(record.remote))
                 : (context.remote(record.remote), context.local(record.local))
-            text += "- \(verb) \(kind)\(size) in \(String(format: "%.1f", record.seconds)) s\(gzip), \(outcome): \(from) -> \(to)\n"
+            data += "- \(verb) \(kind)\(size) in \(String(format: "%.1f", record.seconds)) s\(gzip), \(outcome): "
+                + "\(Untrusted.cleanName(from)) -> \(Untrusted.cleanName(to))\n"
         }
         if !journal.isEmpty {
             let formatter = DateFormatter()
             formatter.dateFormat = "HH:mm"
-            text += "\nServer changes (oldest first):\n"
-            for entry in journal { text += "- \(formatter.string(from: entry.date)) \(context.redact(entry.title))\n" }
+            data += "\nServer changes (oldest first):\n"
+            for entry in journal {
+                data += "- \(formatter.string(from: entry.date)) \(Untrusted.cleanName(context.redact(entry.title)))\n"
+            }
+        }
+        while data.hasSuffix("\n") { data.removeLast() }
+        if !data.isEmpty {
+            text += "\n" + Untrusted.block(source: "transfer history and operation log", data) + "\n"
         }
         return text + "\nReply in the user's language (locale \(language))."
     }

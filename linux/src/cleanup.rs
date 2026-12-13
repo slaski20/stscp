@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
+use crate::untrusted::clean_name;
 use crate::llm::{self, Model, ToolAnswer};
 use crate::smart_search::format_local_time;
 
@@ -127,8 +128,8 @@ pub fn describe_candidates(candidates: &[Candidate], utc_offset_minutes: i32) ->
             let date = if c.modified > 0 { format_local_time(c.modified, utc_offset_minutes)[..10].to_string() } else { "?".into() };
             let size = if c.category == Category::EmptyFolder { "empty".to_string() } else { human(c.size) };
             match c.group {
-                Some(group) => format!("{}\t{size}\t{date}\t{}\tgroup {}", c.path, c.category.label(), group + 1),
-                None => format!("{}\t{size}\t{date}\t{}", c.path, c.category.label()),
+                Some(group) => format!("{}\t{size}\t{date}\t{}\tgroup {}", clean_name(&c.path), c.category.label(), group + 1),
+                None => format!("{}\t{size}\t{date}\t{}", clean_name(&c.path), c.category.label()),
             }
         })
         .collect::<Vec<_>>()
@@ -236,7 +237,7 @@ pub fn propose(
     question: &str,
     language: &str,
 ) -> Result<ToolAnswer<CleanupPlan>, String> {
-    let mut prompt = report.to_string();
+    let mut prompt = crate::untrusted::block("scan of the server by stscp", report);
     let question = question.trim();
     if !question.is_empty() {
         prompt.push_str(&format!("\n\nThe user's question: {question}"));

@@ -98,6 +98,10 @@ struct OperationJournalTests {
         journal.bind(to: "site")
         try await session.makeDirectory(path("new"))
         journal.record("New folder", [.createFolder(path("new"))])
+        try await session.createFile(path("empty.txt"))
+        await #expect(throws: (any Error).self) { try await session.createFile(path("dir/a.txt")) }
+        #expect(try String(contentsOfFile: path("dir/a.txt"), encoding: .utf8) == "a")
+        journal.record("New file", [.createFile(path("empty.txt"))])
         try await session.rename(from: path("dir/a.txt"), to: path("dir/b.txt"))
         journal.record("Rename", [.rename(from: path("dir/a.txt"), to: path("dir/b.txt"))])
         let outcomes = try await session.moveToTrash([path("dir")])
@@ -112,6 +116,7 @@ struct OperationJournalTests {
         }
         #expect(try String(contentsOfFile: path("dir/a.txt"), encoding: .utf8) == "a")
         #expect(!fm.fileExists(atPath: path("new")))
+        #expect(!fm.fileExists(atPath: path("empty.txt")))
     }
 
     @Test func journalCapsEntriesAndForgetsTrashAfterEmptying() {

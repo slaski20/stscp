@@ -8,6 +8,9 @@ struct CommanderView: View {
     @Environment(\.controlActiveState) private var controlActiveState
     @StateObject private var localPanel = LocalPanelModel(url: FileManager.default.homeDirectoryForCurrentUser)
     @StateObject private var remotePanel = RemotePanelModel()
+    /// The right panel in "This Mac" mode (⌘⇧L): a second local folder instead of a server.
+    @StateObject private var rightLocalPanel = LocalPanelModel(url: FileManager.default.homeDirectoryForCurrentUser)
+    @State private var rightIsLocal = false
     @StateObject private var siteStore = SiteStore()
     @StateObject private var transferQueue = TransferQueue()
     @ObservedObject private var transferSettings = TransferSettings.shared
@@ -116,7 +119,7 @@ struct CommanderView: View {
                 LogWindowView(context: request.context, session: request.session, onClose: { logWindow = nil })
             }
             .sheet(item: $folderSync) { request in
-                FolderSyncView(localRoot: request.localRoot, remoteRoot: request.remoteRoot, session: request.session,
+                FolderSyncView(localRoot: request.localRoot, target: request.target,
                                onRun: { plan, exclude in
                                    folderSync = nil
                                    runSync(plan, request: request, exclude: exclude)
@@ -124,10 +127,11 @@ struct CommanderView: View {
                                onClose: { folderSync = nil })
             }
             .sheet(item: $batchRename) { request in
-                BatchRenameView(place: request.side == .local ? "on this Mac" : "on the server", paths: request.paths,
+                BatchRenameView(place: request.isLocal ? "on this Mac" : "on the server", paths: request.paths,
                                 taken: request.taken,
-                                home: request.side == .local ? FileManager.default.homeDirectoryForCurrentUser.path
+                                home: request.isLocal ? FileManager.default.homeDirectoryForCurrentUser.path
                                     : remotePanel.home,
+                                policy: request.isLocal ? .any : remotePanel.profile?.aiPolicy ?? .any,
                                 onRename: { rows in
                                     batchRename = nil
                                     renameBatch(rows, side: request.side)
@@ -167,28 +171,58 @@ struct CommanderView: View {
                     model: localPanel,
                     isActive: activeSide == .local,
                     onActivate: { activeSide = .local },
-                    onTransfer: { items, move in uploadItems(items, move: move) },
+                    onTransfer: { items, move in
+                        if rightIsLocal {
+                            copyLocalItems(items, into: .remote, move: move)
+                        } else {
+                            uploadItems(items, move: move)
+                        }
+                    },
                     onPermissions: { showPermissions(.local) },
                     onDropDownload: { payload in
                         // Remote paths are only meaningful for the connection they were dragged from.
                         guard remotePanel.isConnected, payload.connectionToken == remotePanel.connectionToken else { return false }
                         downloadRemotePaths(payload.entries)
                         return true
-                    }
+                    },
+                    otherIsLocal: rightIsLocal,
+                    onDropLocal: rightIsLocal ? { (entries: [LocalDragPayload.Entry]) -> Bool in
+                        copyLocalPaths(entries, into: .local, move: false)
+                        return true
+                    } : nil
                 )
 
                 Divider()
 
-                RemotePanelView(
-                    model: remotePanel,
-                    isActive: activeSide == .remote,
-                    onActivate: { activeSide = .remote },
-                    onTransfer: { items, move in downloadItems(items, move: move) },
-                    onPermissions: { showPermissions(.remote) },
-                    onOpenSiteManager: { showSiteManager = true },
-                    onDropUpload: { entries in uploadLocalPaths(entries) },
-                    onExplain: { message in explain(title: "Connection failed", message: message, remote: true) }
-                )
+                if rightIsLocal {
+                    LocalPanelView(
+                        model: rightLocalPanel,
+                        isActive: activeSide == .remote,
+                        onActivate: { activeSide = .remote },
+                        onTransfer: { items, move in copyLocalItems(items, into: .local, move: move) },
+                        onPermissions: { showPermissions(.remote) },
+                        onDropDownload: { _ in false },
+                        title: "This Mac",
+                        otherIsLocal: true,
+                        onDropLocal: { entries in
+                            copyLocalPaths(entries, into: .remote, move: false)
+                            return true
+                        },
+                        onShowServer: { perform(.toggleRightPanel) }
+                    )
+                } else {
+                    RemotePanelView(
+                        model: remotePanel,
+                        isActive: activeSide == .remote,
+                        onActivate: { activeSide = .remote },
+                        onTransfer: { items, move in downloadItems(items, move: move) },
+                        onPermissions: { showPermissions(.remote) },
+                        onOpenSiteManager: { showSiteManager = true },
+                        onDropUpload: { entries in uploadLocalPaths(entries) },
+                        onExplain: { message in explain(title: "Connection failed", message: message, remote: true) },
+                        onShowThisMac: { perform(.toggleRightPanel) }
+                    )
+                }
             }
 
             if showQuickView {
@@ -213,7 +247,12 @@ struct CommanderView: View {
         .background(ArrowKeyMonitor { delta, extend in
             switch activeSide {
             case .local: localPanel.moveCursor(by: delta, extend: extend)
-            case .remote: remotePanel.moveCursor(by: delta, extend: extend)
+            case .remote:
+                if rightIsLocal {
+                    rightLocalPanel.moveCursor(by: delta, extend: extend)
+                } else {
+                    remotePanel.moveCursor(by: delta, extend: extend)
+                }
             }
         })
         // Closing the window must not leave the SSH ControlMaster running in the background.
@@ -248,6 +287,16 @@ struct CommanderView: View {
             perform(action)
         }
         .alert(item: localErrorBinding) { error in
+            Alert(
+                title: Text("Local file operation failed"),
+                message: Text(error.message),
+                primaryButton: .default(Text("Explain")) {
+                    explain(title: "Local file operation failed", message: error.message, remote: false)
+                },
+                secondaryButton: .cancel(Text("OK"))
+            )
+        }
+        .alert(item: rightLocalErrorBinding) { error in
             Alert(
                 title: Text("Local file operation failed"),
                 message: Text(error.message),
@@ -327,6 +376,7 @@ struct CommanderView: View {
                 store: siteStore,
                 onConnect: { profile, password in
                     showSiteManager = false
+                    rightIsLocal = false
                     activeSide = .remote
                     Task { await remotePanel.connect(to: profile, password: password) }
                 },
@@ -336,17 +386,15 @@ struct CommanderView: View {
     }
 
     private var deleteConfirmationMessage: String {
-        switch activeSide {
-        case .local:
-            let count = localPanel.selectedItems.count
-            if count == 1, let item = localPanel.selectedItems.first {
+        if let local = activeLocal {
+            let count = local.selectedItems.count
+            if count == 1, let item = local.selectedItems.first {
                 return "Move \(item.name) to Trash?"
             }
             return "Move \(count) selected items to Trash?"
-        case .remote:
-            let items = remotePanel.selectedItems
-            return OperationJournal.deleteMessage(names: items.map(\.name), home: remotePanel.home, paths: items.map(\.path))
         }
+        let items = remotePanel.selectedItems
+        return OperationJournal.deleteMessage(names: items.map(\.name), home: remotePanel.home, paths: items.map(\.path))
     }
 
     /// Icons only (labels in Settings > Window); everything else is in All Commands (⌘⇧P) and the menus.
@@ -381,6 +429,13 @@ struct CommanderView: View {
                 .toggleStyle(.button)
                 .help("Quick View: show the selected text file, log or image below the panels (⌘Y)")
 
+            Divider().frame(height: 22)
+
+            toolButton(activeLocal != nil ? "Terminal" : "SSH Terminal", "terminal",
+                       "Open a terminal in the active panel's folder; SSH shell for the server panel (⌥⌘T)") {
+                perform(.openTerminal)
+            }
+
             Spacer()
 
             Menu {
@@ -391,6 +446,9 @@ struct CommanderView: View {
                 Button("What Takes Space on the Server?…") { perform(.serverSpace) }
                 Button("Duplicates and Junk…") { perform(.duplicates) }
                 Button("What Happened Then? (Logs)…") { perform(.logWindow) }
+                Divider()
+                Button("Show Next Request Before Sending") { perform(.previewNextAIRequest) }
+                Button("AI Request Log…") { perform(.aiRequestLog) }
             } label: {
                 Text("✦ AI")
             }
@@ -418,6 +476,7 @@ struct CommanderView: View {
     /// "folder ⇄ site" for the window and its tab.
     private var windowTitle: String {
         let local = localPanel.currentURL.lastPathComponent
+        if rightIsLocal { return "\(local) ⇄ \(rightLocalPanel.currentURL.lastPathComponent)" }
         guard remotePanel.isConnected, let site = remotePanel.profile else { return local.isEmpty ? "stscp" : local }
         return "\(local) ⇄ \(site.name)"
     }
@@ -433,27 +492,25 @@ struct CommanderView: View {
             commandButton("Rename", "pencil", action: .rename)
             commandButton("Delete", "trash", action: .delete)
             commandButton("Refresh", "arrow.clockwise", action: .refresh)
-            commandButton(activeSide == .local ? "Terminal" : "SSH Terminal", "terminal", action: .openTerminal)
+            commandButton(activeLocal != nil ? "Terminal" : "SSH Terminal", "terminal", action: .openTerminal)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.03))
     }
 
     private func commandButton(_ title: String, _ systemImage: String, action: CommanderAction) -> some View {
-        Button {
-            perform(action)
-        } label: {
-            Label(title, systemImage: systemImage)
-                .frame(maxWidth: .infinity)
-        }
-        .controlSize(.large)
+        FunctionBarButton(title: title, systemImage: systemImage) { perform(action) }
     }
 
     private func perform(_ action: CommanderAction) {
         switch action {
         case .copy, .move:
             let move = action == .move
+            if let source = activeLocal, localModel(activeSide.other) != nil {
+                copyLocalItems(source.selectedItems, into: activeSide.other, move: move)
+                return
+            }
             switch activeSide {
             case .local: uploadItems(localPanel.selectedItems, move: move)
             case .remote: downloadItems(remotePanel.selectedItems, move: move)
@@ -461,11 +518,13 @@ struct CommanderView: View {
         case .rename:
             renameActiveSelection()
         case .delete:
-            let hasSelection = activeSide == .local ? !localPanel.selectedItems.isEmpty : !remotePanel.selectedItems.isEmpty
+            let hasSelection = !(activeLocal.map { $0.selectedItems.isEmpty } ?? remotePanel.selectedItems.isEmpty)
             guard hasSelection else { return }
             showDeleteConfirmation = true
         case .newFolder:
             newFolderInActivePanel()
+        case .newFile:
+            newFileInActivePanel()
         case .refresh:
             refreshActivePanel()
         case .openTerminal:
@@ -506,6 +565,10 @@ struct CommanderView: View {
             showLogWindow()
         case .activitySummary:
             activitySummary = makeActivitySummary()
+        case .aiRequestLog:
+            AIRequestLogView.show()
+        case .previewNextAIRequest:
+            AIRequestGate.previewNextPending = true
         case .versions:
             showVersions()
         case .copyToServer:
@@ -524,7 +587,66 @@ struct CommanderView: View {
             WindowTabs.newTab(openWindow)
         case .toggleFunctionBar:
             transferSettings.showFunctionBar.toggle()
+        case .toggleRightPanel:
+            toggleRightPanel()
         }
+    }
+
+    // MARK: - This Mac in the right panel
+
+    /// The local model of a side: the left panel always, the right one in "This Mac" mode.
+    private func localModel(_ side: PanelSide) -> LocalPanelModel? {
+        side == .local ? localPanel : (rightIsLocal ? rightLocalPanel : nil)
+    }
+
+    private var activeLocal: LocalPanelModel? { localModel(activeSide) }
+
+    /// Switches the right panel between a server and a second local folder. Showing this Mac
+    /// closes the connection, like Disconnect.
+    private func toggleRightPanel() {
+        if rightIsLocal {
+            rightIsLocal = false
+        } else {
+            Task { await remotePanel.disconnect() }
+            rightLocalPanel.reload()
+            rightIsLocal = true
+        }
+        activeSide = .remote
+    }
+
+    private func copyLocalItems(_ items: [LocalFileItem], into side: PanelSide, move: Bool) {
+        copyLocalPaths(items.map { .init(path: $0.url.path, isDirectory: $0.isDirectory) }, into: side, move: move)
+    }
+
+    /// Copies (or moves) local items into the folder of the local panel on `side`, through the
+    /// queue and its overwrite question, like uploads and downloads.
+    private func copyLocalPaths(_ entries: [LocalDragPayload.Entry], into side: PanelSide, move: Bool) {
+        guard let target = localModel(side), !entries.isEmpty else { return }
+        let folder = target.currentURL
+        var items: [PlannedTransfer] = []
+        var mismatched: [String] = []
+        var refused: [String] = []
+        for entry in entries {
+            let source = URL(fileURLWithPath: entry.path)
+            let destination = folder.appendingPathComponent(source.lastPathComponent)
+            if let problem = LocalCopy.problem(source: source, destination: destination, isDirectory: entry.isDirectory) {
+                refused.append(problem)
+                continue
+            }
+            var isDirectory: ObjCBool = false
+            let exists = FileManager.default.fileExists(atPath: destination.path, isDirectory: &isDirectory)
+            if exists, isDirectory.boolValue != entry.isDirectory {
+                mismatched.append(source.lastPathComponent)
+                continue
+            }
+            items.append(PlannedTransfer(name: source.lastPathComponent, localURL: destination, remotePath: "",
+                                         isDirectory: entry.isDirectory, remoteSize: nil, exists: exists, source: source))
+        }
+        if !refused.isEmpty {
+            target.error = LocalOperationError(message: "Not copied: " + refused.joined(separator: "; ") + ".")
+        }
+        guard !items.isEmpty || !mismatched.isEmpty else { return }
+        propose(TransferPlan(route: .local(into: side), move: move, items: items, mismatched: mismatched))
     }
 
     // MARK: - Versions, Copy to Another Server, Send to Servers
@@ -608,9 +730,10 @@ struct CommanderView: View {
     }
 
     private func showSendToServers() {
-        let items = localPanel.selectedItems.filter { !$0.isParentNavigation }
+        let source = activeLocal ?? localPanel
+        let items = source.selectedItems.filter { !$0.isParentNavigation }
         guard !items.isEmpty else {
-            localPanel.error = LocalOperationError(message: "Select files or folders in the local panel first.")
+            source.error = LocalOperationError(message: "Select files or folders in the local panel first.")
             return
         }
         sendToServers = SendToServersRequest(local: items.map { (url: $0.url, isDirectory: $0.isDirectory) },
@@ -645,16 +768,20 @@ struct CommanderView: View {
     }
 
     private func openTerminalForActivePanel() {
-        switch activeSide {
-        case .local:
-            let folder = localPanel.currentURL
+        if let local = activeLocal {
+            let folder = local.currentURL
             Task {
                 do {
                     try await TerminalLauncher.openLocal(at: folder)
                 } catch {
-                    localPanel.error = LocalOperationError(message: "Cannot open Terminal: \(error.localizedDescription)")
+                    local.error = LocalOperationError(message: "Cannot open Terminal: \(error.localizedDescription)")
                 }
             }
+            return
+        }
+        switch activeSide {
+        case .local:
+            break
         case .remote:
             guard remotePanel.isConnected else {
                 remotePanel.error = RemoteOperationError(message: "Connect to a site before opening a remote terminal.")
@@ -675,16 +802,20 @@ struct CommanderView: View {
 
     private func viewSelectedFile() {
         let editor = EditorSettings.shared
-        switch activeSide {
-        case .local:
-            guard let item = localPanel.selectedItems.first(where: { !$0.isDirectory }) else { return }
+        if let local = activeLocal {
+            guard let item = local.selectedItems.first(where: { !$0.isDirectory }) else { return }
             Task {
                 do {
                     try await editor.open(item.url)
                 } catch {
-                    localPanel.error = LocalOperationError(message: "Cannot open \(item.name): \(error.localizedDescription)")
+                    local.error = LocalOperationError(message: "Cannot open \(item.name): \(error.localizedDescription)")
                 }
             }
+            return
+        }
+        switch activeSide {
+        case .local:
+            break
         case .remote:
             guard remotePanel.isConnected,
                   let item = remotePanel.selectedItems.first(where: { !$0.isDirectory }) else { return }
@@ -704,11 +835,14 @@ struct CommanderView: View {
 
     /// The active panel's first selected item, for the quick view.
     private var quickViewTarget: QuickViewTarget {
-        switch activeSide {
-        case .local:
-            guard let item = localPanel.selectedItems.first else { return .nothing }
+        if let local = activeLocal {
+            guard let item = local.selectedItems.first else { return .nothing }
             let stamp = "\(item.size ?? -1):\(item.modifiedAt?.timeIntervalSince1970 ?? 0)"
             return .local(item.url, isDirectory: item.isDirectory, stamp: stamp)
+        }
+        switch activeSide {
+        case .local:
+            return .nothing
         case .remote:
             guard remotePanel.isConnected, let item = remotePanel.selectedItems.first else { return .nothing }
             return .remote(remotePanel.session, path: item.path, isDirectory: item.isDirectory, size: item.size,
@@ -717,18 +851,38 @@ struct CommanderView: View {
     }
 
     private func showFolderSync() {
+        if rightIsLocal {
+            let (left, right) = (localPanel.currentURL, rightLocalPanel.currentURL)
+            // One folder inside the other: the inner one would show up as an extra item of the outer one.
+            guard !LocalCopy.contains(left, right), !LocalCopy.contains(right, left) else {
+                localPanel.error = LocalOperationError(message: "These folders are the same, or one is inside the other, "
+                    + "so they cannot be synchronized. Open two separate folders.")
+                return
+            }
+            folderSync = FolderSyncRequest(localRoot: left, target: .local(right))
+            return
+        }
         guard remotePanel.isConnected else {
             remotePanel.error = RemoteOperationError(message: "Connect to a site first: the local folder is compared with the remote one.")
             return
         }
-        folderSync = FolderSyncRequest(localRoot: localPanel.currentURL, remoteRoot: remotePanel.currentPath,
-                                       session: remotePanel.session)
+        folderSync = FolderSyncRequest(localRoot: localPanel.currentURL,
+                                       target: .server(remotePanel.session, remotePanel.currentPath))
     }
 
     /// Runs an approved synchronization: local deletes to the Trash, remote deletes to the server
     /// trash (one Undo step), transfers through the queue.
     private func runSync(_ plan: FolderSync.Plan, request: FolderSyncRequest, exclude: [String]) {
-        let session = request.session
+        let session: SSHSession
+        let remoteRoot: String
+        switch request.target {
+        case .local(let rightRoot):
+            runLocalSync(plan, left: request.localRoot, right: rightRoot, exclude: exclude)
+            return
+        case .server(let syncSession, let path):
+            session = syncSession
+            remoteRoot = path
+        }
         guard session === remotePanel.session, remotePanel.isConnected else {
             remotePanel.error = RemoteOperationError(message: "The connection changed before the synchronization started. Nothing was changed.")
             return
@@ -751,7 +905,7 @@ struct CommanderView: View {
             transferQueue.enqueueUpload(
                 session: session,
                 localURL: request.localRoot.appendingPathComponent(transfer.path),
-                remotePath: RemotePath.join(request.remoteRoot, transfer.path),
+                remotePath: RemotePath.join(remoteRoot, transfer.path),
                 isDirectory: transfer.isDirectory,
                 compress: compress,
                 exclude: transfer.isDirectory ? exclude : []
@@ -760,7 +914,7 @@ struct CommanderView: View {
         for transfer in plan.downloads {
             transferQueue.enqueueDownload(
                 session: session,
-                remotePath: RemotePath.join(request.remoteRoot, transfer.path),
+                remotePath: RemotePath.join(remoteRoot, transfer.path),
                 localURL: request.localRoot.appendingPathComponent(transfer.path),
                 remoteSize: transfer.isDirectory ? nil : transfer.size,
                 isDirectory: transfer.isDirectory,
@@ -769,7 +923,7 @@ struct CommanderView: View {
             ) { scheduleReload(local: true) }
         }
         guard !plan.deleteRemote.isEmpty else { return }
-        let paths = plan.deleteRemote.map { RemotePath.join(request.remoteRoot, $0) }
+        let paths = plan.deleteRemote.map { RemotePath.join(remoteRoot, $0) }
         let title = paths.count == 1
             ? "Sync: delete \((paths[0] as NSString).lastPathComponent)"
             : "Sync: delete \(paths.count) items"
@@ -783,29 +937,71 @@ struct CommanderView: View {
         }
     }
 
-    /// Reloads the panels once finished transfers pause, instead of once per file.
+    /// Compare & Sync of two local folders: "uploads" copy left → right, "downloads" right → left,
+    /// deletes go to the Trash.
+    private func runLocalSync(_ plan: FolderSync.Plan, left: URL, right: URL, exclude: [String]) {
+        var errors: [String] = []
+        for (root, relatives) in [(left, plan.deleteLocal), (right, plan.deleteRemote)] {
+            for relative in relatives {
+                let url = root.appendingPathComponent(relative)
+                do {
+                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                } catch {
+                    errors.append("\(url.path): \(TransferQueue.describe(error))")
+                }
+            }
+        }
+        if !plan.deleteLocal.isEmpty || !plan.deleteRemote.isEmpty {
+            localPanel.reload()
+            rightLocalPanel.reload()
+        }
+        if !errors.isEmpty {
+            localPanel.error = LocalOperationError(message: "Cannot move to the Trash:\n" + errors.joined(separator: "\n"))
+        }
+        for (transfers, from, to, reloadRight) in [(plan.uploads, left, right, true), (plan.downloads, right, left, false)] {
+            for transfer in transfers {
+                transferQueue.enqueueLocalCopy(
+                    from: from.appendingPathComponent(transfer.path),
+                    to: to.appendingPathComponent(transfer.path),
+                    isDirectory: transfer.isDirectory,
+                    exclude: transfer.isDirectory ? exclude : []
+                ) { scheduleReload(local: !reloadRight, remote: reloadRight) }
+            }
+        }
+    }
+
+    /// Reloads the panels once finished transfers pause (or every second during a long run),
+    /// instead of once per file: thousands of files would list the folders thousands of times. `remote` is
+    /// the right panel, whether it shows a server or this Mac.
     private func scheduleReload(local: Bool = false, remote: Bool = false) {
-        reloadThrottle.request(local: local, remote: remote) { [localPanel, remotePanel] reloadLocal, reloadRemote in
+        reloadThrottle.request(local: local, remote: remote) { [localPanel, remotePanel, rightLocalPanel] reloadLocal, reloadRemote in
             if reloadLocal { localPanel.reload() }
-            if reloadRemote { Task { await remotePanel.reload() } }
+            if reloadRemote {
+                rightLocalPanel.reload()
+                Task { await remotePanel.reload() }
+            }
         }
     }
 
     /// Opens the Permissions dialog for the selection of one panel (symbolic links are left out).
     private func showPermissions(_ side: PanelSide) {
         activeSide = side
-        switch side {
-        case .local:
-            let (targets, skipped) = localPanel.permissionTargets()
+        if let local = localModel(side) {
+            let (targets, skipped) = local.permissionTargets()
             guard !targets.isEmpty else {
-                localPanel.error = LocalOperationError(message: skipped > 0
+                local.error = LocalOperationError(message: skipped > 0
                     ? "Symbolic links have no permissions of their own; change them on the target instead."
                     : "Select the items whose permissions to change first.")
                 return
             }
             let names = targets.map { ($0.path as NSString).lastPathComponent }
-            permissions = PermissionsRequest(side: .local, targets: targets,
+            permissions = PermissionsRequest(side: side, targets: targets,
                                              message: FilePermissions.message(names: names, skippedLinks: skipped))
+            return
+        }
+        switch side {
+        case .local:
+            break
         case .remote:
             guard remotePanel.isConnected else { return }
             let (targets, skipped) = remotePanel.permissionTargets()
@@ -823,26 +1019,31 @@ struct CommanderView: View {
     }
 
     private func applyPermissions(_ mode: Int, request: PermissionsRequest) {
-        switch request.side {
-        case .local: localPanel.changePermissions(request.targets, to: mode)
-        case .remote: Task { await remotePanel.changePermissions(request.targets, to: mode) }
+        if let local = localModel(request.side) {
+            local.changePermissions(request.targets, to: mode)
+        } else {
+            Task { await remotePanel.changePermissions(request.targets, to: mode) }
         }
     }
 
     private func showBatchRename() {
-        switch activeSide {
-        case .local:
-            let selected = localPanel.selectedItems
+        if let local = activeLocal {
+            let selected = local.selectedItems
             guard !selected.isEmpty else {
-                localPanel.error = LocalOperationError(message: "Select the items to rename first.")
+                local.error = LocalOperationError(message: "Select the items to rename first.")
                 return
             }
-            let folder = localPanel.currentURL.path
+            let folder = local.currentURL.path
             let chosen = Set(selected.map(\.name))
             let names = ((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []).filter { !chosen.contains($0) }
             let paths = selected.map { $0.url.path }
-            batchRename = BatchRenameRequest(side: .local, paths: paths,
+            batchRename = BatchRenameRequest(side: activeSide, isLocal: true, paths: paths,
                                              taken: [RemotePath.parent(of: paths[0]): Set(names)])
+            return
+        }
+        switch activeSide {
+        case .local:
+            break
         case .remote:
             guard remotePanel.isConnected else { return }
             let selected = remotePanel.selectedItems
@@ -857,30 +1058,29 @@ struct CommanderView: View {
                 let chosen = Set(paths)
                 taken[remotePanel.currentPath] = Set(remotePanel.items.filter { !chosen.contains($0.path) }.map(\.name))
             }
-            batchRename = BatchRenameRequest(side: .remote, paths: paths, taken: taken)
+            batchRename = BatchRenameRequest(side: .remote, isLocal: false, paths: paths, taken: taken)
         }
     }
 
     private func renameBatch(_ rows: [BatchRename.Row], side: PanelSide) {
-        switch side {
-        case .local:
-            Task {
-                let tag = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
-                let outcome = await BatchRename.execute(rows, tag: tag) { BatchRename.renameLocal($0) }
-                localPanel.reload()
-                if !outcome.errors.isEmpty {
-                    localPanel.error = LocalOperationError(message: "Some items were not renamed:\n" + outcome.errors.joined(separator: "\n"))
-                }
-            }
-        case .remote:
+        guard let local = localModel(side) else {
             Task { await remotePanel.renameBatch(rows) }
+            return
+        }
+        Task {
+            let tag = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
+            let outcome = await BatchRename.execute(rows, tag: tag) { BatchRename.renameLocal($0) }
+            local.reload()
+            if !outcome.errors.isEmpty {
+                local.error = LocalOperationError(message: "Some items were not renamed:\n" + outcome.errors.joined(separator: "\n"))
+            }
         }
     }
 
     /// F4: local files open in the editor as they are; a remote file is downloaded, opened, and
     /// uploaded again whenever the editor saves it.
     private func editSelectedFile() {
-        guard activeSide == .remote else {
+        guard activeLocal == nil else {
             viewSelectedFile()
             return
         }
@@ -918,18 +1118,24 @@ struct CommanderView: View {
     }
 
     private func refreshActivePanel() {
-        switch activeSide {
-        case .local: localPanel.reload()
-        case .remote: Task { await remotePanel.refresh() }
+        if let local = activeLocal {
+            local.reload()
+        } else {
+            Task { await remotePanel.refresh() }
         }
     }
 
     private func renameActiveSelection() {
+        if let local = activeLocal {
+            guard let item = local.selectedItems.first else { return }
+            dialogText = item.name
+            pendingDialog = PendingDialog(kind: .renameLocal, title: "Rename", message: "Enter a new name for \(item.name).",
+                                          confirmTitle: "Rename", side: activeSide)
+            return
+        }
         switch activeSide {
         case .local:
-            guard let item = localPanel.selectedItems.first else { return }
-            dialogText = item.name
-            pendingDialog = PendingDialog(kind: .renameLocal, title: "Rename", message: "Enter a new name for \(item.name).", confirmTitle: "Rename")
+            break
         case .remote:
             guard let item = remotePanel.selectedItems.first else { return }
             // Search results show a path below the searched folder; only the last part is renamed.
@@ -940,10 +1146,15 @@ struct CommanderView: View {
     }
 
     private func newFolderInActivePanel() {
+        if let local = activeLocal {
+            dialogText = "New Folder"
+            pendingDialog = PendingDialog(kind: .newFolderLocal, title: "New Folder", message: "Create a folder in \(local.currentURL.path).",
+                                          confirmTitle: "Create", side: activeSide)
+            return
+        }
         switch activeSide {
         case .local:
-            dialogText = "New Folder"
-            pendingDialog = PendingDialog(kind: .newFolderLocal, title: "New Folder", message: "Create a folder in \(localPanel.currentURL.path).", confirmTitle: "Create")
+            break
         case .remote:
             guard remotePanel.isConnected else { return }
             dialogText = "New Folder"
@@ -951,19 +1162,35 @@ struct CommanderView: View {
         }
     }
 
+    private func newFileInActivePanel() {
+        if let local = activeLocal {
+            dialogText = "New File.txt"
+            pendingDialog = PendingDialog(kind: .newFileLocal, title: "New File", message: "Create an empty file in \(local.currentURL.path).",
+                                          confirmTitle: "Create", side: activeSide)
+            return
+        }
+        guard activeSide == .remote, remotePanel.isConnected else { return }
+        dialogText = "New File.txt"
+        pendingDialog = PendingDialog(kind: .newFileRemote, title: "New File", message: "Create an empty file in \(remotePanel.currentPath).",
+                                      confirmTitle: "Create")
+    }
+
     private func deleteActiveSelection() {
-        switch activeSide {
-        case .local: localPanel.deleteSelected()
-        case .remote: Task { await remotePanel.deleteSelected() }
+        if let local = activeLocal {
+            local.deleteSelected()
+        } else {
+            Task { await remotePanel.deleteSelected() }
         }
     }
 
     private func confirm(_ dialog: PendingDialog) {
         switch dialog.kind {
-        case .renameLocal: localPanel.renameSelected(to: dialogText)
-        case .newFolderLocal: localPanel.createFolder(named: dialogText)
+        case .renameLocal: localModel(dialog.side)?.renameSelected(to: dialogText)
+        case .newFolderLocal: localModel(dialog.side)?.createFolder(named: dialogText)
         case .renameRemote: Task { await remotePanel.renameSelected(to: dialogText) }
         case .newFolderRemote: Task { await remotePanel.createFolder(named: dialogText) }
+        case .newFileLocal: localModel(dialog.side)?.createFile(named: dialogText)
+        case .newFileRemote: Task { await remotePanel.createFile(named: dialogText) }
         }
         pendingDialog = nil
     }
@@ -1021,7 +1248,7 @@ struct CommanderView: View {
                     exclude: candidate.exclude
                 ))
             }
-            propose(TransferPlan(direction: .upload, move: move, session: session, items: items, mismatched: mismatched))
+            propose(TransferPlan(route: .upload(session), move: move, items: items, mismatched: mismatched))
         }
     }
 
@@ -1058,7 +1285,7 @@ struct CommanderView: View {
                 exclude: candidate.exclude
             ))
         }
-        propose(TransferPlan(direction: .download, move: move, session: remotePanel.session, items: items, mismatched: mismatched))
+        propose(TransferPlan(route: .download(remotePanel.session), move: move, items: items, mismatched: mismatched))
     }
 
     /// Starts conflict-free plans immediately; otherwise asks before anything is replaced.
@@ -1078,16 +1305,16 @@ struct CommanderView: View {
 
     /// Configuration files an upload would replace on the server, for the review (at most 4).
     private func reviewPairs(_ plan: TransferPlan) -> [(local: PreviewFile, server: PreviewFile)] {
-        guard plan.direction == .upload else { return [] }
+        guard case .upload(let session) = plan.route else { return [] }
         let pairs: [(local: PreviewFile, server: PreviewFile)] = plan.conflicts
             .filter { !$0.isDirectory && AIPreview.isConfigName($0.name) }
-            .map { (local: PreviewFile.local($0.localURL), server: PreviewFile.remote(plan.session, $0.remotePath)) }
+            .map { (local: PreviewFile.local($0.localURL), server: PreviewFile.remote(session, $0.remotePath)) }
             .filter { !previewExcluded($0.local) && !previewExcluded($0.server) }
         return Array(pairs.prefix(4))
     }
 
     private func canReview(_ plan: TransferPlan) -> Bool {
-        !reviewPairs(plan).isEmpty && (try? AssistantSettings.currentModel()) != nil
+        !reviewPairs(plan).isEmpty && (try? AssistantSettings.model(for: .preview, policy: remotePanel.profile?.aiPolicy ?? .any)) != nil
     }
 
     /// Opens the review; the overwrite question returns when it closes, and later plans keep waiting.
@@ -1114,18 +1341,28 @@ struct CommanderView: View {
     }
 
     private func start(_ plan: TransferPlan, includingExisting: Bool) {
+        let session: SSHSession
+        switch plan.route {
+        case .local(let side):
+            startLocal(plan, into: side, includingExisting: includingExisting)
+            return
+        case .upload(let planSession), .download(let planSession):
+            session = planSession
+        }
         // The user may have reconnected elsewhere while the question was open.
-        guard plan.session === remotePanel.session, remotePanel.isConnected else {
+        guard session === remotePanel.session, remotePanel.isConnected else {
             if !plan.items.isEmpty {
                 remotePanel.error = RemoteOperationError(message: "The connection changed before the transfer started. Nothing was transferred.")
             }
             return
         }
         for item in plan.items where includingExisting || !item.exists {
-            switch plan.direction {
+            switch plan.route {
+            case .local:
+                break
             case .upload:
                 transferQueue.enqueueUpload(
-                    session: plan.session,
+                    session: session,
                     localURL: item.localURL,
                     remotePath: item.remotePath,
                     isDirectory: item.isDirectory,
@@ -1133,12 +1370,11 @@ struct CommanderView: View {
                     compress: transferSettings.compressFolderTransfers,
                     exclude: item.exclude
                 ) {
-                    Task { await remotePanel.reload() }
-                    if plan.move { localPanel.reload() }
+                    scheduleReload(local: plan.move, remote: true)
                 }
             case .download:
                 transferQueue.enqueueDownload(
-                    session: plan.session,
+                    session: session,
                     remotePath: item.remotePath,
                     localURL: item.localURL,
                     remoteSize: item.remoteSize,
@@ -1147,9 +1383,28 @@ struct CommanderView: View {
                     compress: transferSettings.compressFolderTransfers,
                     exclude: item.exclude
                 ) {
-                    localPanel.reload()
-                    if plan.move { Task { await remotePanel.reload() } }
+                    scheduleReload(local: true, remote: plan.move)
                 }
+            }
+        }
+    }
+
+    /// Local copies between the two panels; the right panel may have gone back to a server
+    /// while the question was open.
+    private func startLocal(_ plan: TransferPlan, into side: PanelSide, includingExisting: Bool) {
+        guard localModel(side) != nil, localModel(side.other) != nil else {
+            if !plan.items.isEmpty {
+                remotePanel.error = RemoteOperationError(message: "The right panel no longer shows this Mac. Nothing was copied.")
+            }
+            return
+        }
+        for item in plan.items where includingExisting || !item.exists {
+            guard let from = item.source else { continue }
+            transferQueue.enqueueLocalCopy(from: from, to: item.localURL, isDirectory: item.isDirectory,
+                                           moveSource: plan.move) {
+                // The right panel counts as "remote" here; the left one as "local".
+                let right = side == .remote
+                scheduleReload(local: right ? plan.move : true, remote: right ? true : plan.move)
             }
         }
     }
@@ -1157,9 +1412,10 @@ struct CommanderView: View {
     private func reportSkipped(_ plan: TransferPlan) {
         let message = "Skipped \(Self.nameList(plan.mismatched)): the destination already has a "
             + "file where a folder would go, or a folder where a file would go."
-        switch plan.direction {
+        switch plan.route {
         case .upload: remotePanel.error = RemoteOperationError(message: message)
         case .download: localPanel.error = LocalOperationError(message: message)
+        case .local(let side): (localModel(side) ?? localPanel).error = LocalOperationError(message: message)
         }
     }
 
@@ -1174,11 +1430,13 @@ struct CommanderView: View {
     private func overwriteMessage(_ plan: TransferPlan) -> String {
         let conflicts = plan.conflicts
         // Command-bar plans may target any folder, so name the one the conflicts are in.
+        let isUpload: Bool
+        if case .upload = plan.route { isUpload = true } else { isUpload = false }
         let folders = Set(conflicts.map { item in
-            plan.direction == .upload ? RemotePath.parent(of: item.remotePath) : item.localURL.deletingLastPathComponent().path
+            isUpload ? RemotePath.parent(of: item.remotePath) : item.localURL.deletingLastPathComponent().path
         })
         let folder = folders.count == 1 ? "in \(folders.first!)" : "in their destination folders"
-        let place = plan.direction == .upload ? "on the server \(folder)" : folder
+        let place = isUpload ? "on the server \(folder)" : folder
         var lines = ["Already \(place): \(Self.nameList(conflicts.map(\.name)))."]
         lines.append("Overwriting replaces existing files and cannot be undone.")
         if conflicts.contains(where: \.isDirectory) {
@@ -1193,6 +1451,9 @@ struct CommanderView: View {
         }
         if plan.move {
             lines.append("Moved sources are removed only after their copy is verified; skipped items stay where they are.")
+        }
+        if case .local = plan.route, plan.move {
+            lines.append("Moved items go to the Trash after they are copied.")
         }
         return lines.joined(separator: "\n\n")
     }
@@ -1211,7 +1472,7 @@ struct CommanderView: View {
         let homes = [FileManager.default.homeDirectoryForCurrentUser.path] + (remotePanel.home.map { [$0] } ?? [])
         let message = AIExclusions.current().redact(message, homes: homes)
         let report = ErrorHelp.Report(title: title, message: message, site: profile.map(ErrorHelp.siteSummary),
-                                      host: profile?.host)
+                                      host: profile?.host, policy: profile?.aiPolicy ?? .any)
         // Let a closing alert finish before the sheet opens.
         Task { explainReport = report }
     }
@@ -1305,7 +1566,8 @@ struct CommanderView: View {
         let summary = ActivitySummary.summarize(records, journal: journal, context: context)
         let prompt = ActivitySummary.prompt(summary, records: records, journal: journal, context: context,
                                             language: ClaudeAPI.userLanguage)
-        return ActivitySummaryRequest(summary: summary, prompt: prompt)
+        return ActivitySummaryRequest(summary: summary, prompt: prompt,
+                                      policy: remotePanel.isConnected ? remotePanel.profile?.aiPolicy ?? .any : .any)
     }
 
     private func showLogWindow() {
@@ -1321,21 +1583,28 @@ struct CommanderView: View {
     private func showAIPreview() {
         let connected = remotePanel.isConnected
         let session = remotePanel.session
-        let many: [PreviewFile] = activeSide == .local
-            ? localPanel.selectedItems.filter { !$0.isDirectory }.map { .local($0.url) }
-            : (connected ? remotePanel.selectedItems.filter { !$0.isDirectory }.map { .remote(session, $0.path) } : [])
+        let activeModel = activeLocal
+        let many: [PreviewFile]
+        if let activeModel {
+            many = activeModel.selectedItems.filter { !$0.isDirectory }.map { PreviewFile.local($0.url) }
+        } else if connected {
+            many = remotePanel.selectedItems.filter { !$0.isDirectory }.map { PreviewFile.remote(session, $0.path) }
+        } else {
+            many = []
+        }
         if many.count > 1 {
             showManyPreview(many)
             return
         }
-        switch activeSide {
-        case .local:
-            guard let item = localPanel.selectedItems.first(where: { !$0.isDirectory }) else {
-                localPanel.error = LocalOperationError(message: "Select a file first.")
+        if let activeModel {
+            guard let item = activeModel.selectedItems.first(where: { !$0.isDirectory }) else {
+                activeModel.error = LocalOperationError(message: "Select a file first.")
                 return
             }
             var counterpart: PreviewFile?
-            if connected {
+            if let other = localModel(activeSide.other) {
+                counterpart = localCounterpart(named: item.name, in: other).map { .local($0) }
+            } else if connected {
                 let selected = remotePanel.selectedItems
                 let path = selected.count == 1 && !selected[0].isDirectory
                     ? selected[0].path
@@ -1343,24 +1612,24 @@ struct CommanderView: View {
                 counterpart = path.map { .remote(session, $0) }
             }
             openAIPreview(.local(item.url), counterpart: counterpart)
-        case .remote:
-            guard connected, let item = remotePanel.selectedItems.first(where: { !$0.isDirectory }) else {
-                remotePanel.error = RemoteOperationError(message: "Select a file first.")
-                return
-            }
-            let selected = localPanel.selectedItems
-            var counterpart: PreviewFile?
-            if selected.count == 1, !selected[0].isDirectory {
-                counterpart = .local(selected[0].url)
-            } else {
-                let url = localPanel.currentURL.appendingPathComponent((item.path as NSString).lastPathComponent)
-                var isDirectory: ObjCBool = false
-                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue {
-                    counterpart = .local(url)
-                }
-            }
-            openAIPreview(.remote(session, item.path), counterpart: counterpart)
+            return
         }
+        guard connected, let item = remotePanel.selectedItems.first(where: { !$0.isDirectory }) else {
+            remotePanel.error = RemoteOperationError(message: "Select a file first.")
+            return
+        }
+        let counterpart = localCounterpart(named: (item.path as NSString).lastPathComponent, in: localPanel)
+        openAIPreview(.remote(session, item.path), counterpart: counterpart.map { .local($0) })
+    }
+
+    /// The file selected in a local panel, or one named `name` in its folder.
+    private func localCounterpart(named name: String, in panel: LocalPanelModel) -> URL? {
+        let selected = panel.selectedItems
+        if selected.count == 1, !selected[0].isDirectory { return selected[0].url }
+        let url = panel.currentURL.appendingPathComponent(name)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else { return nil }
+        return url
     }
 
     /// Excluded files are never read for the model; an excluded counterpart is just not offered.
@@ -1376,7 +1645,7 @@ struct CommanderView: View {
         if excluded(file) {
             let message = "\(file.name) is on the AI exclusion list in Settings, so stscp does not send it to the model."
             if case .local = file {
-                localPanel.error = LocalOperationError(message: message)
+                (activeLocal ?? localPanel).error = LocalOperationError(message: message)
             } else {
                 remotePanel.error = RemoteOperationError(message: message)
             }
@@ -1409,8 +1678,8 @@ struct CommanderView: View {
             aiPreview = AIPreviewRequest(mode: .many(allowed, leftOut: leftOut))
             return
         }
-        if activeSide == .local {
-            localPanel.error = LocalOperationError(message: message)
+        if let local = activeLocal {
+            local.error = LocalOperationError(message: message)
         } else {
             remotePanel.error = RemoteOperationError(message: message)
         }
@@ -1453,7 +1722,8 @@ struct CommanderView: View {
             localFolder: localPanel.currentURL.path,
             localSelection: localPanel.selectedItems.map { $0.url.path },
             remote: remote,
-            active: activeSide == .local ? .local : .remote,
+            // The command bar knows the left folder and the server; "This Mac" on the right is not described.
+            active: activeSide == .local || rightIsLocal ? .local : .remote,
             exclusions: AIExclusions.current()
         )
     }
@@ -1591,7 +1861,8 @@ private struct CommandBarRequest: Identifiable {
     let isConnected: Bool
 }
 
-/// One upload or download, with whether its destination already exists.
+/// One upload, download or local copy, with whether its destination already exists.
+/// A local copy goes from `source` to `localURL` and has no `remotePath`.
 private struct PlannedTransfer {
     let name: String
     let localURL: URL
@@ -1601,14 +1872,21 @@ private struct PlannedTransfer {
     let exists: Bool
     /// Folder transfers only: names skipped anywhere inside.
     var exclude: [String] = []
+    var source: URL?
 }
 
-/// A batch of transfers waiting for overwrite confirmation, bound to the session it was checked against.
+/// A batch of transfers waiting for overwrite confirmation, bound to the session it was checked
+/// against (or, for copies between two local panels, to the panel it copies into).
 private struct TransferPlan: Identifiable {
+    enum Route {
+        case upload(SSHSession)
+        case download(SSHSession)
+        case local(into: PanelSide)
+    }
+
     let id = UUID()
-    let direction: TransferDirection
+    let route: Route
     let move: Bool
-    let session: SSHSession
     let items: [PlannedTransfer]
     let mismatched: [String]
 
@@ -1620,6 +1898,8 @@ private enum DialogKind {
     case renameRemote
     case newFolderLocal
     case newFolderRemote
+    case newFileLocal
+    case newFileRemote
 }
 
 private struct PendingDialog: Identifiable {
@@ -1628,18 +1908,19 @@ private struct PendingDialog: Identifiable {
     let title: String
     let message: String
     let confirmTitle: String
+    /// The panel a local dialog acts on (the right one may show this Mac).
+    var side: PanelSide = .local
 }
 
 private extension CommanderView {
     var showHiddenBinding: Binding<Bool> {
         Binding(
-            get: { activeSide == .local ? localPanel.showHidden : remotePanel.showHidden },
+            get: { activeLocal?.showHidden ?? remotePanel.showHidden },
             set: { newValue in
-                switch activeSide {
-                case .local:
-                    localPanel.showHidden = newValue
-                    localPanel.reload()
-                case .remote:
+                if let local = activeLocal {
+                    local.showHidden = newValue
+                    local.reload()
+                } else {
                     remotePanel.showHidden = newValue
                     Task { await remotePanel.reload() }
                 }
@@ -1649,6 +1930,10 @@ private extension CommanderView {
 
     var localErrorBinding: Binding<LocalOperationError?> {
         Binding(get: { localPanel.error }, set: { localPanel.error = $0 })
+    }
+
+    var rightLocalErrorBinding: Binding<LocalOperationError?> {
+        Binding(get: { rightLocalPanel.error }, set: { rightLocalPanel.error = $0 })
     }
 
     var remoteErrorBinding: Binding<RemoteOperationError?> {
@@ -1668,8 +1953,7 @@ private extension CommanderView {
 private struct FolderSyncRequest: Identifiable {
     let id = UUID()
     let localRoot: URL
-    let remoteRoot: String
-    let session: SSHSession
+    let target: FolderSyncTarget
 }
 
 private struct PermissionsRequest: Identifiable {
@@ -1682,6 +1966,8 @@ private struct PermissionsRequest: Identifiable {
 private struct BatchRenameRequest: Identifiable {
     let id = UUID()
     let side: PanelSide
+    /// Local items (left panel, or the right one showing this Mac).
+    let isLocal: Bool
     let paths: [String]
     let taken: [String: Set<String>]
 }
@@ -1692,15 +1978,20 @@ private final class ReloadThrottle: ObservableObject {
     private var local = false
     private var remote = false
     private var generation = 0
+    private var firstRequest: Date?
 
     func request(local: Bool, remote: Bool, perform: @escaping @MainActor (Bool, Bool) -> Void) {
         self.local = self.local || local
         self.remote = self.remote || remote
         generation += 1
         let current = generation
+        if firstRequest == nil { firstRequest = Date() }
         Task {
             try? await Task.sleep(nanoseconds: 400_000_000)
-            guard current == generation else { return }
+            // A steady stream of finished files still shows up about once a second.
+            let waitedLong = firstRequest.map { Date().timeIntervalSince($0) > 1 } ?? false
+            guard current == generation || waitedLong, self.local || self.remote else { return }
+            firstRequest = nil
             let (reloadLocal, reloadRemote) = (self.local, self.remote)
             self.local = false
             self.remote = false
@@ -1719,5 +2010,36 @@ struct AnyLabelStyle: LabelStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         make(configuration)
+    }
+}
+
+/// A flat function-bar button: no border, an accent tint on hover and when pressed.
+private struct FunctionBarButton: View {
+    let title: String
+    let systemImage: String
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(FlatBarButtonStyle(isHovered: isHovered))
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct FlatBarButtonStyle: ButtonStyle {
+    let isHovered: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.accentColor.opacity(configuration.isPressed ? 0.22 : (isHovered ? 0.12 : 0)))
+            )
     }
 }

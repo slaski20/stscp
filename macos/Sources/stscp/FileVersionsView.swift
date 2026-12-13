@@ -97,8 +97,8 @@ struct FileVersionsView: View {
     private func row(_ line: FileVersions.DiffLine) -> some View {
         switch line {
         case .same(let text): Text("  " + text)
-        case .removed(let text): Text("- " + text).foregroundStyle(.red)
-        case .added(let text): Text("+ " + text).foregroundStyle(.green)
+        case .removed(let text): Text("- " + text).foregroundStyle(Color.errorText)
+        case .added(let text): Text("+ " + text).foregroundStyle(Color.successText)
         case .skipped(let count):
             Text("  ⋯ \(count) unchanged line\(count == 1 ? "" : "s")").italic().foregroundStyle(.secondary)
         }

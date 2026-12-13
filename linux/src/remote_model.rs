@@ -15,7 +15,7 @@ use crate::journal::{self, Journal, ModeChange, Operation};
 use crate::permissions;
 use crate::remote_path;
 use crate::site::{session_passwords, AuthMethod, SiteProfile};
-use crate::ssh::{FindQuery, ItemKind, SshSession, TrashOutcome};
+use crate::ssh::{FindQuery, ItemKind, PendingHostKey, SshError, SshSession, TrashOutcome};
 use crate::sorting::{ls_date_key, sort_items, Day, SortOrder, Sortable};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -97,6 +97,9 @@ pub struct RemotePanelModel {
     pub search: RefCell<Option<SearchResults>>,
     /// The remote home folder of the current connection (holds the server trash).
     pub home: RefCell<Option<String>>,
+    /// A connection that stopped at an unknown host key: the key, the site and the password to
+    /// connect with once the user trusts it. The window asks and takes it.
+    pub pending_host_key: RefCell<Option<(PendingHostKey, SiteProfile, Option<String>)>>,
     /// Changes made on this site, newest last; Undo reverses the newest.
     pub journal: RefCell<Journal>,
     undoing: Cell<bool>,
@@ -124,6 +127,7 @@ impl RemotePanelModel {
             busy: Cell::new(false),
             search: RefCell::new(None),
             home: RefCell::new(None),
+            pending_host_key: RefCell::new(None),
             journal: RefCell::new(Journal::default()),
             undoing: Cell::new(false),
             session: RefCell::new(session),
@@ -365,6 +369,9 @@ impl RemotePanelModel {
                 if self.connection_id.get() != request {
                     return;
                 }
+                if let SshError::HostKeyUnknown(pending) = &error {
+                    *self.pending_host_key.borrow_mut() = Some((pending.clone(), profile.clone(), password.clone()));
+                }
                 *self.state.borrow_mut() = ConnectionState::Failed(error.to_string());
                 self.notify();
             }
@@ -507,7 +514,7 @@ impl RemotePanelModel {
         let target = path.clone();
         // Only a folder this call created is logged, so Undo never removes one that existed.
         let result = blocking(move || {
-            let existed = session.item_kinds(&[target.clone()])?[0] != ItemKind::Missing;
+            let existed = session.item_kinds(std::slice::from_ref(&target))?[0] != ItemKind::Missing;
             session.make_directory(&target).map(|()| !existed)
         })
         .await;
@@ -516,6 +523,25 @@ impl RemotePanelModel {
                 if created {
                     self.record(&site, format!("New folder {name}"), vec![Operation::CreateFolder(path)]);
                 }
+                self.reload().await;
+            }
+            Err(error) => self.set_error(error.to_string()),
+        }
+    }
+
+    /// Creates an empty file in the current folder; an existing name is refused, never overwritten.
+    pub async fn create_file(self: &Rc<Self>, name: &str) {
+        let name = name.trim().to_string();
+        if !self.is_connected() || !self.valid_entry_name(&name) {
+            return;
+        }
+        let session = self.session();
+        let site = self.journal.borrow().site.clone();
+        let path = remote_path::join(&self.current_path(), &name);
+        let target = path.clone();
+        match blocking(move || session.create_file(&target)).await {
+            Ok(()) => {
+                self.record(&site, format!("New file {name}"), vec![Operation::CreateFile(path)]);
                 self.reload().await;
             }
             Err(error) => self.set_error(error.to_string()),

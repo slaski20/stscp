@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        AIRequestPrompt.install()
     }
 }
 
@@ -68,6 +69,11 @@ struct StscpApp: App {
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
 
+                Button("Right Panel: This Mac or Server") {
+                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.toggleRightPanel)
+                }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+
                 Divider()
 
                 // Like a two-panel commander: F5 copies and F6 moves from the active panel to the other one.
@@ -119,6 +125,11 @@ struct StscpApp: App {
                     NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.newFolder)
                 }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
+
+                Button("New File") {
+                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.newFile)
+                }
+                .keyboardShortcut("n", modifiers: [.command, .option])
 
                 Button("Delete") {
                     NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.delete)
@@ -191,6 +202,14 @@ struct StscpApp: App {
                     NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.logWindow)
                 }
 
+                Button("Show Next AI Request Before Sending") {
+                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.previewNextAIRequest)
+                }
+
+                Button("AI Request Log...") {
+                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.aiRequestLog)
+                }
+
                 Divider()
 
                 Button("Show or Hide the Function Key Bar") {
@@ -211,9 +230,12 @@ extension StscpApp {
     }
 }
 
+/// `local` is the left panel, `remote` the right one (a server, or this Mac in "This Mac" mode).
 enum PanelSide: String, Hashable {
     case local
     case remote
+
+    var other: PanelSide { self == .local ? .remote : .local }
 }
 
 enum CommanderAction {
@@ -224,6 +246,8 @@ enum CommanderAction {
     case rename
     case delete
     case newFolder
+    /// Creates an empty file in the active panel's folder (⌥⌘N); never overwrites.
+    case newFile
     case refresh
     /// Opens Terminal in the active panel's folder: locally, or over SSH for the remote panel.
     case openTerminal
@@ -276,6 +300,12 @@ enum CommanderAction {
     /// Opens a commander in a new window tab (⌘T).
     case newTab
     case toggleFunctionBar
+    /// Shows this Mac in the right panel instead of a server, or a server again (⌘⇧L).
+    case toggleRightPanel
+    /// The AI Request Log window: every request sent to a model, without content.
+    case aiRequestLog
+    /// The next assistant request waits in the Send question, whatever Settings say.
+    case previewNextAIRequest
 }
 
 extension Notification.Name {
