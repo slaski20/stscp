@@ -25,7 +25,7 @@ struct PanelStatusTests {
 
     @Test func dfOutputGivesTheAvailableBytes() {
         let gnu = "Filesystem     1024-blocks    Used Available Capacity Mounted on\n/dev/sda1         1000      600       400      60% /\n"
-        #expect(PanelStatus.parseDFAvailable(gnu) == 400 * 1024)
+        #expect(PanelStatus.parseDFAvailable(gnu) == Int64(400 * 1024))
         let spaces = "Filesystem 1024-blocks Used Available Capacity Mounted on\nmap auto_home 0 0 0 100% /System/Volumes/Data/home dir\n"
         #expect(PanelStatus.parseDFAvailable(spaces) == 0)
         #expect(PanelStatus.parseDFAvailable("") == nil)
@@ -44,7 +44,7 @@ struct PanelStatusTests {
         profile.username = "tester"
         try await session.connect(profile)
         let answer = try await session.freeSpace("/srv/my data")
-        #expect(answer.free == 5 * 1024)
+        #expect(answer.free == Int64(5 * 1024))
         let last = await calls.all.last ?? []
         #expect(Array(last.suffix(4)) == ["'df'", "'-Pk'", "'--'", "'/srv/my data'"])
     }
