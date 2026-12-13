@@ -306,7 +306,7 @@ struct HostKeyTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let knownHosts = dir.appendingPathComponent("ssh/known_hosts")
         let server = HostKeyServer(known: false, knownHosts: knownHosts)
-        let session = SSHSession(runWithEnvironment: { try await server.run($0, $1) }, verifyHostKeys: true)
+        let session = SSHSession(runWithEnvironment: { executable, args, _ in try await server.run(executable, args) }, verifyHostKeys: true)
         do {
             try await session.connect(profile())
             Issue.record("connected without confirming the key")
@@ -326,7 +326,7 @@ struct HostKeyTests {
 
     @Test func changedKeyIsRefusedWithAClearMessage() async {
         let server = HostKeyServer(known: true, changed: true, knownHosts: folder())
-        let session = SSHSession(runWithEnvironment: { try await server.run($0, $1) }, verifyHostKeys: true)
+        let session = SSHSession(runWithEnvironment: { executable, args, _ in try await server.run(executable, args) }, verifyHostKeys: true)
         do {
             try await session.connect(profile())
             Issue.record("connected despite a changed key")
@@ -337,7 +337,7 @@ struct HostKeyTests {
 
     @Test func inconclusiveProbeConnectsOnlyWithStrictChecking() async {
         let server = InconclusiveProbeServer()
-        let session = SSHSession(runWithEnvironment: { try await server.run($0, $1) }, verifyHostKeys: true)
+        let session = SSHSession(runWithEnvironment: { executable, args, _ in try await server.run(executable, args) }, verifyHostKeys: true)
         do {
             try await session.connect(profile())
             Issue.record("connected without a key check")
