@@ -1,9 +1,13 @@
 # stscp
 
 A native, lightweight WinSCP-style SFTP client for macOS, built with SwiftUI for macOS 13+; an
-Ubuntu/Linux version (Rust + GTK 4) with the same features lives in [`linux/`](linux/README.md).
+Ubuntu/Linux version (Rust + GTK 4) with the same features lives in [`linux/`](linux/).
 
 ![stscp main window: local folder on the left, remote server on the right](macos/Resources/stscp.png)
+
+The Ubuntu version (0.3.0), with two local folders side by side:
+
+![stscp on Ubuntu: two folders of this computer side by side](linux/stscp.png)
 
 ## Features
 
@@ -44,7 +48,8 @@ Security → Open Anyway**), or remove the quarantine attribute:
 xattr -dr com.apple.quarantine /Applications/stscp.app
 ```
 
-On Ubuntu, see [`linux/README.md`](linux/README.md).
+On Ubuntu 22.04+ (GTK 4.6+), download `stscp_<version>_amd64.deb` or `..._arm64.deb` and run
+`sudo apt install ./stscp_<version>_amd64.deb`.
 
 ## Building from source
 
@@ -61,6 +66,7 @@ dependencies. You need Xcode or the Command Line Tools (`xcode-select --install`
 | `swift build` / `swift build -c release` | build with SwiftPM |
 | `scripts/build-app.sh` | `build/stscp.app` |
 | `scripts/build-dmg.sh` | an ad-hoc signed DMG (not notarized) |
+| `scripts/build-macos.sh [--arch arm64\|x86_64\|universal]` | `build/stscp_<version>_macos-<arch>.dmg`; signed and notarized with `SIGN_IDENTITY` / `NOTARY_PROFILE` |
 | `swift test`, `bash Tests/Scripts/test-launcher.sh` | regression tests |
 
 ## Security

@@ -66,16 +66,20 @@ enum LocalCopy {
 
     /// Copies a file, link or folder; `exclude` names (globs) are skipped inside folders. Refuses
     /// what `problem` refuses, whoever calls it (the panels, Compare & Sync).
-    static func copy(from source: URL, to destination: URL, exclude: [String] = []) throws {
+    /// `isCancelled` is asked before each item; a cancelled copy stops with "Cancelled.".
+    static func copy(from source: URL, to destination: URL, exclude: [String] = [],
+                     isCancelled: @Sendable () -> Bool = { false }) throws {
         if let problem = problem(source: source, destination: destination, isDirectory: false) {
             throw Failure(message: "\(problem). Nothing was copied.")
         }
-        try copyTree(from: source, to: destination, exclude: exclude, skip: nil)
+        try copyTree(from: source, to: destination, exclude: exclude, skip: nil, isCancelled: isCancelled)
     }
 
     /// `skip`: the top destination folder, never copied into itself even if it turns up inside the
     /// source (it was checked before, but the folders may change meanwhile).
-    private static func copyTree(from source: URL, to destination: URL, exclude: [String], skip: Identity?) throws {
+    private static func copyTree(from source: URL, to destination: URL, exclude: [String], skip: Identity?,
+                                 isCancelled: @Sendable () -> Bool) throws {
+        if isCancelled() { throw Failure(message: "Cancelled.") }
         let fileManager = FileManager.default
         let attributes = try fileManager.attributesOfItem(atPath: source.path)
         if attributes[.type] as? FileAttributeType == .typeDirectory {
@@ -92,7 +96,8 @@ enum LocalCopy {
                 if exclude.contains(where: { AIExclusions.glob($0, name) }) { continue }
                 let child = source.appendingPathComponent(name)
                 if let skip, Identity(child.path, followLinks: false) == skip { continue }
-                try copyTree(from: child, to: destination.appendingPathComponent(name), exclude: exclude, skip: skip)
+                try copyTree(from: child, to: destination.appendingPathComponent(name), exclude: exclude, skip: skip,
+                             isCancelled: isCancelled)
             }
             if let modified = attributes[.modificationDate] {
                 try? fileManager.setAttributes([.modificationDate: modified], ofItemAtPath: destination.path)

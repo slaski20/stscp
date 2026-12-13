@@ -81,6 +81,9 @@ pub fn copy(source: &Path, destination: &Path, exclude: &[String]) -> Result<(),
 /// `skip`: the top destination folder, never copied into itself even if it turns up inside the
 /// source (it was checked before, but the folders may change meanwhile).
 fn copy_tree(source: &Path, destination: &Path, exclude: &[String], skip: Option<Identity>) -> Result<(), String> {
+    if crate::process::cancelled() {
+        return Err("Cancelled.".into());
+    }
     let meta = fs::symlink_metadata(source).map_err(|e| format!("{}: {e}", source.display()))?;
     if meta.is_dir() {
         match fs::metadata(destination) {

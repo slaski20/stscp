@@ -187,6 +187,22 @@ struct SiteManagerView: View {
             Section("Remote Path") {
                 TextField("Initial directory (. for home)", text: $draft.remotePath)
             }
+
+            Section {
+                Toggle("Strict host key checking", isOn: $draft.strictHostKey)
+                Picker("Assistant (AI)", selection: $draft.aiPolicy) {
+                    ForEach(AIPolicy.allCases) { Text($0.label).tag($0) }
+                }
+            } header: {
+                Text("Security")
+            } footer: {
+                Text("stscp shows the fingerprint of a new server key and asks before trusting it; with strict checking, "
+                    + "ssh also refuses to connect whenever the key is not already in known_hosts. The assistant setting "
+                    + "says which model may get data from this server (paths, listings, file samples, logs); for "
+                    + "production servers choose a local model or turn it off.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
         .onChange(of: draft) { newValue in

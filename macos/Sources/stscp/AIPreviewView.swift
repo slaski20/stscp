@@ -43,6 +43,20 @@ enum PreviewFile: Sendable {
 
 /// What the AI preview works on.
 enum PreviewMode: Sendable {
+    /// The server session of the first file on the server, whose AI setting applies.
+    var remoteSession: SSHSession? {
+        let files: [PreviewFile]
+        switch self {
+        case .single(let file, let counterpart): files = [file] + (counterpart.map { [$0] } ?? [])
+        case .many(let list, _): files = list
+        case .review(let pairs): files = pairs.flatMap { [$0.local, $0.server] }
+        }
+        for file in files {
+            if case .remote(let session, _) = file { return session }
+        }
+        return nil
+    }
+
     /// One file; `counterpart` is the same file in the other panel, for Compare.
     case single(PreviewFile, counterpart: PreviewFile?)
     /// Several selected files (at most `AIPreview.maxFiles`); `leftOut` names the selected files
@@ -77,7 +91,7 @@ final class AIPreviewModel: ObservableObject {
 
     init(mode: PreviewMode) {
         do {
-            languageModel = try AssistantSettings.currentModel()
+            languageModel = try AssistantSettings.model(for: .preview, session: mode.remoteSession)
             setupHint = ""
         } catch {
             languageModel = nil
@@ -289,7 +303,7 @@ struct AIPreviewView: View {
             }
             ScrollView {
                 Text(model.answer)
-                    .foregroundStyle(model.answerIsError ? Color.red : Color.primary)
+                    .foregroundStyle(model.answerIsError ? Color.errorText : Color.primary)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

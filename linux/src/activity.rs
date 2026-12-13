@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 
+use crate::untrusted::clean_name;
 use crate::ai_exclusions::{AiExclusions, PLACEHOLDER};
 use crate::error_help;
 use crate::journal::{JournalEntry, Operation};
@@ -145,7 +146,7 @@ fn counted<K: std::hash::Hash + Eq + Clone>(keys: impl Iterator<Item = K>) -> Ve
         *count += 1;
     }
     let mut result: Vec<(K, usize)> = order.into_iter().map(|k| { let n = counts[&k]; (k, n) }).collect();
-    result.sort_by(|a, b| b.1.cmp(&a.1));
+    result.sort_by_key(|a| std::cmp::Reverse(a.1));
     result
 }
 
@@ -202,12 +203,13 @@ fn transfer_lines(records: &[TransferRecord], context: &Context) -> Vec<String> 
 }
 
 fn journal_line(journal: &[JournalEntry]) -> Option<String> {
-    let (mut trashed, mut renames, mut folders, mut modes, mut replaced) = (0, 0, 0, 0, 0);
+    let (mut trashed, mut renames, mut folders, mut files, mut modes, mut replaced) = (0, 0, 0, 0, 0, 0);
     for operation in journal.iter().flat_map(|e| &e.operations) {
         match operation {
             Operation::Trash(items) => trashed += items.len(),
             Operation::Rename { .. } => renames += 1,
             Operation::CreateFolder(_) => folders += 1,
+            Operation::CreateFile(_) => files += 1,
             Operation::ChangeMode(changes) => modes += changes.len(),
             Operation::Overwrite { .. } => replaced += 1,
         }
@@ -221,6 +223,9 @@ fn journal_line(journal: &[JournalEntry]) -> Option<String> {
     }
     if folders > 0 {
         parts.push(plural(folders, "new folder", "new folders"));
+    }
+    if files > 0 {
+        parts.push(plural(files, "new file", "new files"));
     }
     if modes > 0 {
         parts.push(plural(modes, "permission change", "permission changes"));
@@ -389,8 +394,10 @@ pub fn prompt(
         }
     }
     let skip = records.len().saturating_sub(PROMPT_TRANSFERS);
+    // Paths, error messages and change titles come from file names and the server.
+    let mut data = String::new();
     if !records.is_empty() {
-        text.push_str(&format!("\nTransfers (oldest first, last {}):\n", records.len() - skip));
+        data.push_str(&format!("Transfers (oldest first, last {}):\n", records.len() - skip));
     }
     for record in &records[skip..] {
         let kind = if record.is_directory { "folder" } else { "file" };
@@ -410,16 +417,23 @@ pub fn prompt(
             Direction::Upload => (context.local(&record.local), context.remote(&record.remote)),
             Direction::Download => (context.remote(&record.remote), context.local(&record.local)),
         };
-        text.push_str(&format!(
-            "- {verb} {kind}{size} in {:.1} s{gzip}, {outcome}: {from} -> {to}\n",
-            record.seconds
+        data.push_str(&format!(
+            "- {verb} {kind}{size} in {:.1} s{gzip}, {outcome}: {} -> {}\n",
+            record.seconds,
+            clean_name(&from),
+            clean_name(&to)
         ));
     }
     if !journal.is_empty() {
-        text.push_str("\nServer changes (oldest first):\n");
+        data.push_str("\nServer changes (oldest first):\n");
         for entry in journal {
-            text.push_str(&format!("- {} {}\n", entry.time, context.redact(&entry.title)));
+            data.push_str(&format!("- {} {}\n", entry.time, clean_name(&context.redact(&entry.title))));
         }
+    }
+    if !data.is_empty() {
+        text.push('\n');
+        text.push_str(&crate::untrusted::block("transfer history and operation log", data.trim_end()));
+        text.push('\n');
     }
     text.push_str(&format!("\nReply in the user's language (locale {language})."));
     text

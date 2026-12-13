@@ -102,6 +102,8 @@ enum ErrorHelp {
         let site: String?
         /// Fills in example commands of the built-in explanations.
         let host: String?
+        /// The AI setting of the site involved (Site Manager > AI).
+        var policy: AIPolicy = .any
     }
 
     static func siteSummary(_ profile: SiteProfile) -> String {
@@ -125,7 +127,7 @@ enum ErrorHelp {
     - Site Manager fields: host, port, username, sign-in (SSH key/ssh-agent, or password), identity file, start folder.
     - Key sites run ssh with BatchMode=yes: nothing can prompt, so a passphrase-protected key must be loaded into ssh-agent.
     - Password sites send the password through SSH_ASKPASS, one attempt per connection.
-    - New host keys are accepted automatically (StrictHostKeyChecking=accept-new); changed host keys are refused.
+    - New host keys are shown (SHA-256 fingerprint) and saved only after the user confirms them; when stscp cannot check the key first, ssh runs with StrictHostKeyChecking=yes; changed host keys are refused.
     - Settings: parallel transfers (1-4) share one connection; optional gzip for folder transfers.
     - The remote account needs a normal login shell; stscp never uses sudo.
 
@@ -136,7 +138,9 @@ enum ErrorHelp {
 
     /// The question sent with `systemPrompt`.
     static func prompt(_ report: Report, language: String) -> String {
-        var text = "\(report.title)\n\nError message:\n\(report.message.trimmingCharacters(in: .whitespacesAndNewlines))\n"
+        let message = Untrusted.block(source: "error message shown by stscp",
+                                      report.message.trimmingCharacters(in: .whitespacesAndNewlines))
+        var text = "\(report.title)\n\nError message:\n\(message)\n"
         if let site = report.site {
             text += "\nSite: \(site)\n"
         }

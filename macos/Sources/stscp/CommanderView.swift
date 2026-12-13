@@ -131,6 +131,7 @@ struct CommanderView: View {
                                 taken: request.taken,
                                 home: request.isLocal ? FileManager.default.homeDirectoryForCurrentUser.path
                                     : remotePanel.home,
+                                policy: request.isLocal ? .any : remotePanel.profile?.aiPolicy ?? .any,
                                 onRename: { rows in
                                     batchRename = nil
                                     renameBatch(rows, side: request.side)
@@ -428,6 +429,13 @@ struct CommanderView: View {
                 .toggleStyle(.button)
                 .help("Quick View: show the selected text file, log or image below the panels (⌘Y)")
 
+            Divider().frame(height: 22)
+
+            toolButton(activeLocal != nil ? "Terminal" : "SSH Terminal", "terminal",
+                       "Open a terminal in the active panel's folder; SSH shell for the server panel (⌥⌘T)") {
+                perform(.openTerminal)
+            }
+
             Spacer()
 
             Menu {
@@ -438,6 +446,9 @@ struct CommanderView: View {
                 Button("What Takes Space on the Server?…") { perform(.serverSpace) }
                 Button("Duplicates and Junk…") { perform(.duplicates) }
                 Button("What Happened Then? (Logs)…") { perform(.logWindow) }
+                Divider()
+                Button("Show Next Request Before Sending") { perform(.previewNextAIRequest) }
+                Button("AI Request Log…") { perform(.aiRequestLog) }
             } label: {
                 Text("✦ AI")
             }
@@ -484,18 +495,12 @@ struct CommanderView: View {
             commandButton(activeLocal != nil ? "Terminal" : "SSH Terminal", "terminal", action: .openTerminal)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.03))
     }
 
     private func commandButton(_ title: String, _ systemImage: String, action: CommanderAction) -> some View {
-        Button {
-            perform(action)
-        } label: {
-            Label(title, systemImage: systemImage)
-                .frame(maxWidth: .infinity)
-        }
-        .controlSize(.large)
+        FunctionBarButton(title: title, systemImage: systemImage) { perform(action) }
     }
 
     private func perform(_ action: CommanderAction) {
@@ -518,6 +523,8 @@ struct CommanderView: View {
             showDeleteConfirmation = true
         case .newFolder:
             newFolderInActivePanel()
+        case .newFile:
+            newFileInActivePanel()
         case .refresh:
             refreshActivePanel()
         case .openTerminal:
@@ -558,6 +565,10 @@ struct CommanderView: View {
             showLogWindow()
         case .activitySummary:
             activitySummary = makeActivitySummary()
+        case .aiRequestLog:
+            AIRequestLogView.show()
+        case .previewNextAIRequest:
+            AIRequestGate.previewNextPending = true
         case .versions:
             showVersions()
         case .copyToServer:
@@ -959,7 +970,8 @@ struct CommanderView: View {
         }
     }
 
-    /// Reloads the panels once finished transfers pause, instead of once per file. `remote` is
+    /// Reloads the panels once finished transfers pause (or every second during a long run),
+    /// instead of once per file: thousands of files would list the folders thousands of times. `remote` is
     /// the right panel, whether it shows a server or this Mac.
     private func scheduleReload(local: Bool = false, remote: Bool = false) {
         reloadThrottle.request(local: local, remote: remote) { [localPanel, remotePanel, rightLocalPanel] reloadLocal, reloadRemote in
@@ -1150,6 +1162,19 @@ struct CommanderView: View {
         }
     }
 
+    private func newFileInActivePanel() {
+        if let local = activeLocal {
+            dialogText = "New File.txt"
+            pendingDialog = PendingDialog(kind: .newFileLocal, title: "New File", message: "Create an empty file in \(local.currentURL.path).",
+                                          confirmTitle: "Create", side: activeSide)
+            return
+        }
+        guard activeSide == .remote, remotePanel.isConnected else { return }
+        dialogText = "New File.txt"
+        pendingDialog = PendingDialog(kind: .newFileRemote, title: "New File", message: "Create an empty file in \(remotePanel.currentPath).",
+                                      confirmTitle: "Create")
+    }
+
     private func deleteActiveSelection() {
         if let local = activeLocal {
             local.deleteSelected()
@@ -1164,6 +1189,8 @@ struct CommanderView: View {
         case .newFolderLocal: localModel(dialog.side)?.createFolder(named: dialogText)
         case .renameRemote: Task { await remotePanel.renameSelected(to: dialogText) }
         case .newFolderRemote: Task { await remotePanel.createFolder(named: dialogText) }
+        case .newFileLocal: localModel(dialog.side)?.createFile(named: dialogText)
+        case .newFileRemote: Task { await remotePanel.createFile(named: dialogText) }
         }
         pendingDialog = nil
     }
@@ -1287,7 +1314,7 @@ struct CommanderView: View {
     }
 
     private func canReview(_ plan: TransferPlan) -> Bool {
-        !reviewPairs(plan).isEmpty && (try? AssistantSettings.currentModel()) != nil
+        !reviewPairs(plan).isEmpty && (try? AssistantSettings.model(for: .preview, policy: remotePanel.profile?.aiPolicy ?? .any)) != nil
     }
 
     /// Opens the review; the overwrite question returns when it closes, and later plans keep waiting.
@@ -1343,8 +1370,7 @@ struct CommanderView: View {
                     compress: transferSettings.compressFolderTransfers,
                     exclude: item.exclude
                 ) {
-                    Task { await remotePanel.reload() }
-                    if plan.move { localPanel.reload() }
+                    scheduleReload(local: plan.move, remote: true)
                 }
             case .download:
                 transferQueue.enqueueDownload(
@@ -1357,8 +1383,7 @@ struct CommanderView: View {
                     compress: transferSettings.compressFolderTransfers,
                     exclude: item.exclude
                 ) {
-                    localPanel.reload()
-                    if plan.move { Task { await remotePanel.reload() } }
+                    scheduleReload(local: true, remote: plan.move)
                 }
             }
         }
@@ -1367,7 +1392,7 @@ struct CommanderView: View {
     /// Local copies between the two panels; the right panel may have gone back to a server
     /// while the question was open.
     private func startLocal(_ plan: TransferPlan, into side: PanelSide, includingExisting: Bool) {
-        guard let target = localModel(side), let source = localModel(side.other) else {
+        guard localModel(side) != nil, localModel(side.other) != nil else {
             if !plan.items.isEmpty {
                 remotePanel.error = RemoteOperationError(message: "The right panel no longer shows this Mac. Nothing was copied.")
             }
@@ -1377,8 +1402,9 @@ struct CommanderView: View {
             guard let from = item.source else { continue }
             transferQueue.enqueueLocalCopy(from: from, to: item.localURL, isDirectory: item.isDirectory,
                                            moveSource: plan.move) {
-                target.reload()
-                if plan.move { source.reload() }
+                // The right panel counts as "remote" here; the left one as "local".
+                let right = side == .remote
+                scheduleReload(local: right ? plan.move : true, remote: right ? true : plan.move)
             }
         }
     }
@@ -1446,7 +1472,7 @@ struct CommanderView: View {
         let homes = [FileManager.default.homeDirectoryForCurrentUser.path] + (remotePanel.home.map { [$0] } ?? [])
         let message = AIExclusions.current().redact(message, homes: homes)
         let report = ErrorHelp.Report(title: title, message: message, site: profile.map(ErrorHelp.siteSummary),
-                                      host: profile?.host)
+                                      host: profile?.host, policy: profile?.aiPolicy ?? .any)
         // Let a closing alert finish before the sheet opens.
         Task { explainReport = report }
     }
@@ -1540,7 +1566,8 @@ struct CommanderView: View {
         let summary = ActivitySummary.summarize(records, journal: journal, context: context)
         let prompt = ActivitySummary.prompt(summary, records: records, journal: journal, context: context,
                                             language: ClaudeAPI.userLanguage)
-        return ActivitySummaryRequest(summary: summary, prompt: prompt)
+        return ActivitySummaryRequest(summary: summary, prompt: prompt,
+                                      policy: remotePanel.isConnected ? remotePanel.profile?.aiPolicy ?? .any : .any)
     }
 
     private func showLogWindow() {
@@ -1871,6 +1898,8 @@ private enum DialogKind {
     case renameRemote
     case newFolderLocal
     case newFolderRemote
+    case newFileLocal
+    case newFileRemote
 }
 
 private struct PendingDialog: Identifiable {
@@ -1949,15 +1978,20 @@ private final class ReloadThrottle: ObservableObject {
     private var local = false
     private var remote = false
     private var generation = 0
+    private var firstRequest: Date?
 
     func request(local: Bool, remote: Bool, perform: @escaping @MainActor (Bool, Bool) -> Void) {
         self.local = self.local || local
         self.remote = self.remote || remote
         generation += 1
         let current = generation
+        if firstRequest == nil { firstRequest = Date() }
         Task {
             try? await Task.sleep(nanoseconds: 400_000_000)
-            guard current == generation else { return }
+            // A steady stream of finished files still shows up about once a second.
+            let waitedLong = firstRequest.map { Date().timeIntervalSince($0) > 1 } ?? false
+            guard current == generation || waitedLong, self.local || self.remote else { return }
+            firstRequest = nil
             let (reloadLocal, reloadRemote) = (self.local, self.remote)
             self.local = false
             self.remote = false
@@ -1976,5 +2010,36 @@ struct AnyLabelStyle: LabelStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         make(configuration)
+    }
+}
+
+/// A flat function-bar button: no border, an accent tint on hover and when pressed.
+private struct FunctionBarButton: View {
+    let title: String
+    let systemImage: String
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(FlatBarButtonStyle(isHovered: isHovered))
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct FlatBarButtonStyle: ButtonStyle {
+    let isHovered: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.accentColor.opacity(configuration.isPressed ? 0.22 : (isHovered ? 0.12 : 0)))
+            )
     }
 }

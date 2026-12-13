@@ -29,8 +29,9 @@ enum SmartSearch {
         let folder: String
 
         var describe: String {
-            "Current date and time: \(now)\nUser's locale: \(language)\nServer: \(site)\n- home folder: \(home)\n"
-                + "- remote panel folder: \(folder)"
+            "Current date and time: \(now)\nUser's locale: \(language)\nServer: \(site)\n"
+                + "- home folder: \(Untrusted.cleanName(home))\n"
+                + "- remote panel folder: \(Untrusted.cleanName(folder))"
         }
 
         func resolve(_ raw: String) -> String? {

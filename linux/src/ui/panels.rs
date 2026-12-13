@@ -3,10 +3,10 @@
 
 //! The local and remote panels (port of `LocalPanelView.swift` and `RemotePanelView.swift`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -16,6 +16,8 @@ use crate::launchers;
 use crate::local_model::{LocalFileItem, LocalPanelModel};
 use crate::remote_model::{ConnectionState, RemoteFileItem, RemotePanelModel};
 use crate::sorting::SortKey;
+use crate::file_kind::FileKind;
+use crate::panel_status;
 use crate::ui::file_list::{Column, DragToken, FileList, Row};
 
 impl Row for LocalFileItem {
@@ -65,11 +67,19 @@ fn header_row(icon: &str, title: &str) -> (gtk::Box, gtk::Image) {
     (row, image)
 }
 
+/// The strip above a file list (title, path, filter); padding and background come from the CSS.
+fn panel_header() -> gtk::Box {
+    let header = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    header.add_css_class("stscp-panel-header");
+    header
+}
+
 fn path_entry() -> gtk::Entry {
     let entry = gtk::Entry::new();
     entry.set_hexpand(true);
     entry.set_placeholder_text(Some("Path"));
     entry.add_css_class("flat");
+    entry.add_css_class("stscp-path");
     entry
 }
 
@@ -78,6 +88,22 @@ fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
     button.add_css_class("flat");
     button.set_tooltip_text(Some(tooltip));
     button
+}
+
+/// The status line under a panel's list (see `panel_status`).
+fn status_label() -> gtk::Label {
+    let label = gtk::Label::new(None);
+    label.set_xalign(0.0);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    label.add_css_class("stscp-status");
+    label
+}
+
+/// Bytes of the selected files (folders add nothing) and how many rows are selected.
+fn selection_totals<'a>(sizes: impl Iterator<Item = (bool, Option<u64>)> + 'a) -> (usize, u64) {
+    sizes.fold((0, 0), |(count, bytes), (is_directory, size)| {
+        (count + 1, bytes + if is_directory { 0 } else { size.unwrap_or(0) })
+    })
 }
 
 fn panel_box() -> gtk::Box {
@@ -155,6 +181,10 @@ pub struct LocalPanel {
     path: gtk::Entry,
     search: gtk::SearchEntry,
     shown_path: RefCell<PathBuf>,
+    status: gtk::Label,
+    /// Free bytes on the disk of `shown_path`, once known.
+    free: Cell<Option<u64>>,
+    this: RefCell<Weak<Self>>,
     menu: gio::Menu,
     /// Rows dropped from the other local panel ("This Computer" on the right); `None` while the
     /// other panel shows a server.
@@ -174,11 +204,7 @@ impl LocalPanel {
         server_button: bool,
     ) -> Rc<Self> {
         let widget = panel_box();
-        let header = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        header.set_margin_top(10);
-        header.set_margin_bottom(10);
-        header.set_margin_start(10);
-        header.set_margin_end(10);
+        let header = panel_header();
         let (top, icon) = header_row("computer-symbolic", title);
         let path = path_entry();
         let refresh = icon_button("view-refresh-symbolic", "Refresh");
@@ -202,8 +228,13 @@ impl LocalPanel {
         menu.append(Some("Move to Remote"), Some("local.move"));
         menu.append(Some("Show in File Manager"), Some("local.reveal"));
         menu.append(Some("Copy Path"), Some("local.copy-path"));
+        menu.append(Some("Rename…"), Some("win.rename"));
         menu.append(Some("Permissions…"), Some("win.permissions"));
         menu.append(Some("Send to Servers…"), Some("win.send-many"));
+        let create = gio::Menu::new();
+        create.append(Some("New Folder…"), Some("win.new-folder"));
+        create.append(Some("New File…"), Some("win.new-file"));
+        menu.append_section(None, &create);
         let section = gio::Menu::new();
         section.append(Some("Go to Parent"), Some("local.parent"));
         menu.append_section(None, &section);
@@ -222,7 +253,7 @@ impl LocalPanel {
                         } else if i.is_directory {
                             "folder-symbolic"
                         } else {
-                            "text-x-generic-symbolic"
+                            FileKind::of(&i.name).icon_name()
                         }
                     }),
                     sort: Some(SortKey::Name),
@@ -244,6 +275,8 @@ impl LocalPanel {
             &menu,
         );
         widget.append(&list.scrolled);
+        let status = status_label();
+        widget.append(&status);
         list_shortcuts(&list.view, "local");
         {
             let model = model.clone();
@@ -258,9 +291,13 @@ impl LocalPanel {
             path,
             search,
             shown_path: RefCell::new(PathBuf::new()),
+            status,
+            free: Cell::new(None),
+            this: RefCell::new(Weak::new()),
             menu: menu.clone(),
             on_drop_local: RefCell::new(None),
         });
+        *panel.this.borrow_mut() = Rc::downgrade(&panel);
         let hooks = Rc::new(hooks);
         let activate: Rc<dyn Fn()> = {
             let hooks = hooks.clone();
@@ -300,9 +337,13 @@ impl LocalPanel {
         }
         {
             let (model, activate) = (panel.model.clone(), activate.clone());
+            let weak = Rc::downgrade(&panel);
             panel.list.connect_selection_changed(move |ids| {
                 *model.selection.borrow_mut() = ids;
                 activate();
+                if let Some(panel) = weak.upgrade() {
+                    panel.update_status();
+                }
             });
         }
         {
@@ -409,7 +450,9 @@ impl LocalPanel {
         let current = self.model.current();
         if *self.shown_path.borrow() != current {
             self.path.set_text(&current.to_string_lossy());
-            *self.shown_path.borrow_mut() = current;
+            *self.shown_path.borrow_mut() = current.clone();
+            self.free.set(None);
+            self.load_free_space(current);
         }
         let query = self.model.query.borrow().clone();
         if self.search.text() != query {
@@ -417,6 +460,32 @@ impl LocalPanel {
         }
         let selection: HashSet<String> = self.model.selection.borrow().clone();
         self.list.set_items(self.model.visible_items(), &selection);
+        self.update_status();
+    }
+
+    fn update_status(&self) {
+        let total = self.model.visible_items().iter().filter(|i| !i.is_parent).count();
+        let selected = self.model.selected_items();
+        let (count, bytes) = selection_totals(selected.iter().filter(|i| !i.is_parent).map(|i| (i.is_directory, i.size)));
+        self.status.set_text(&panel_status::summary(total, count, bytes, self.free.get(), |b| glib::format_size(b).to_string()));
+    }
+
+    /// Asks the file system (without blocking) how much room the folder's disk has left.
+    fn load_free_space(&self, folder: PathBuf) {
+        let weak = self.this.borrow().clone();
+        glib::spawn_future_local(async move {
+            let info = gio::File::for_path(&folder)
+                .query_filesystem_info_future(gio::FILE_ATTRIBUTE_FILESYSTEM_FREE, glib::Priority::DEFAULT_IDLE)
+                .await;
+            let Some(panel) = weak.upgrade() else { return };
+            if *panel.shown_path.borrow() != folder {
+                return;
+            }
+            let free = info.ok().filter(|i| i.has_attribute(gio::FILE_ATTRIBUTE_FILESYSTEM_FREE))
+                .map(|i| i.attribute_uint64(gio::FILE_ATTRIBUTE_FILESYSTEM_FREE));
+            panel.free.set(free);
+            panel.update_status();
+        });
     }
 
     pub fn set_active(&self, active: bool) {
@@ -483,8 +552,16 @@ pub struct RemotePanel {
     placeholder_button: gtk::Button,
     local_button: gtk::Button,
     explain_button: gtk::Button,
-    on_explain: RefCell<Option<Rc<dyn Fn(String)>>>,
+    on_explain: RefCell<Option<super::ExplainHandler>>,
     shown_path: RefCell<String>,
+    status: gtk::Label,
+    connection: gtk::Label,
+    status_bar: gtk::Box,
+    /// Free bytes and the command's round trip, for the connection and folder in `measured`.
+    free: Cell<Option<u64>>,
+    round_trip: Cell<Option<u64>>,
+    measured: RefCell<Option<(u64, String)>>,
+    this: RefCell<Weak<Self>>,
     results_bar: gtk::Box,
     results_label: gtk::Label,
 }
@@ -498,11 +575,7 @@ impl RemotePanel {
         on_drop_upload: impl Fn(Vec<LocalEntry>) + 'static,
     ) -> Rc<Self> {
         let widget = panel_box();
-        let header = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        header.set_margin_top(10);
-        header.set_margin_bottom(10);
-        header.set_margin_start(10);
-        header.set_margin_end(10);
+        let header = panel_header();
         let (top, icon) = header_row("network-offline-symbolic", "Remote");
         let path = path_entry();
         let subtitle = gtk::Label::new(None);
@@ -546,9 +619,14 @@ impl RemotePanel {
         menu.append(Some("Copy to Local"), Some("remote.copy"));
         menu.append(Some("Move to Local"), Some("remote.move"));
         menu.append(Some("Copy Path"), Some("remote.copy-path"));
+        menu.append(Some("Rename…"), Some("win.rename"));
         menu.append(Some("Permissions…"), Some("win.permissions"));
         menu.append(Some("Versions…"), Some("win.versions"));
         menu.append(Some("Copy to Another Server…"), Some("win.relay"));
+        let create = gio::Menu::new();
+        create.append(Some("New Folder…"), Some("win.new-folder"));
+        create.append(Some("New File…"), Some("win.new-file"));
+        menu.append_section(None, &create);
         let section = gio::Menu::new();
         section.append(Some("Go to Parent"), Some("remote.parent"));
         menu.append_section(None, &section);
@@ -569,7 +647,7 @@ impl RemotePanel {
                         } else if i.is_directory {
                             "folder-remote-symbolic"
                         } else {
-                            "text-x-generic-symbolic"
+                            FileKind::of(&i.name).icon_name()
                         }
                     }),
                     sort: Some(SortKey::Name),
@@ -613,6 +691,7 @@ impl RemotePanel {
         placeholder_message.set_max_width_chars(50);
         let placeholder_button = gtk::Button::with_label("Site Manager…");
         placeholder_button.add_css_class("pill");
+        placeholder_button.add_css_class("suggested-action");
         placeholder_button.set_halign(gtk::Align::Center);
         placeholder.append(&placeholder_icon);
         placeholder.append(&placeholder_title);
@@ -639,6 +718,19 @@ impl RemotePanel {
         stack.add_named(&placeholder, Some("placeholder"));
         stack.add_named(&list.scrolled, Some("list"));
         widget.append(&stack);
+        let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        status_bar.add_css_class("stscp-status");
+        let status = gtk::Label::new(None);
+        status.set_xalign(0.0);
+        status.set_hexpand(true);
+        status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let connection = gtk::Label::new(None);
+        connection.set_xalign(1.0);
+        connection.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        connection.set_tooltip_text(Some("The server and how long the last status check took over the connection"));
+        status_bar.append(&status);
+        status_bar.append(&connection);
+        widget.append(&status_bar);
 
         let panel = Rc::new(Self {
             widget,
@@ -659,9 +751,17 @@ impl RemotePanel {
             explain_button,
             on_explain: RefCell::new(None),
             shown_path: RefCell::new(String::new()),
+            status,
+            connection,
+            status_bar,
+            free: Cell::new(None),
+            round_trip: Cell::new(None),
+            measured: RefCell::new(None),
+            this: RefCell::new(Weak::new()),
             results_bar,
             results_label,
         });
+        *panel.this.borrow_mut() = Rc::downgrade(&panel);
         let hooks = Rc::new(hooks);
         let activate: Rc<dyn Fn()> = {
             let hooks = hooks.clone();
@@ -709,9 +809,13 @@ impl RemotePanel {
         }
         {
             let (model, activate) = (panel.model.clone(), activate.clone());
+            let weak = Rc::downgrade(&panel);
             panel.list.connect_selection_changed(move |ids| {
                 *model.selection.borrow_mut() = ids;
                 activate();
+                if let Some(panel) = weak.upgrade() {
+                    panel.update_status();
+                }
             });
         }
         {
@@ -894,6 +998,50 @@ impl RemotePanel {
         self.results_label.set_text(&results.unwrap_or_default());
         let selection: HashSet<String> = self.model.selection.borrow().clone();
         self.list.set_items(self.model.visible_items(), &selection);
+
+        self.status_bar.set_visible(connected);
+        if connected {
+            let key = (self.model.connection_token(), self.model.current_path());
+            if self.measured.borrow().as_ref() != Some(&key) {
+                *self.measured.borrow_mut() = Some(key.clone());
+                self.free.set(None);
+                self.load_free_space(key);
+            }
+        } else {
+            *self.measured.borrow_mut() = None;
+            self.round_trip.set(None);
+        }
+        self.update_status();
+    }
+
+    fn update_status(&self) {
+        let total = self.model.visible_items().iter().filter(|i| !i.is_parent).count();
+        let selected = self.model.selected_items();
+        let (count, bytes) = selection_totals(selected.iter().filter(|i| !i.is_parent).map(|i| (i.is_directory, i.size)));
+        // Search results span many folders and disks, so no free space there.
+        let free = if self.model.is_showing_search() { None } else { self.free.get() };
+        self.status.set_text(&panel_status::summary(total, count, bytes, free, |b| glib::format_size(b).to_string()));
+        let site = self.model.profile.borrow().as_ref().map(|p| p.subtitle()).unwrap_or_default();
+        self.connection.set_text(&panel_status::connection(&site, self.round_trip.get()));
+    }
+
+    /// Runs `df` for the folder on the server; its answer and the time it took fill the status.
+    fn load_free_space(&self, key: (u64, String)) {
+        let weak = self.this.borrow().clone();
+        let session = self.model.session();
+        glib::spawn_future_local(async move {
+            let path = key.1.clone();
+            let answer = crate::background::blocking(move || session.free_space(&path)).await;
+            let Some(panel) = weak.upgrade() else { return };
+            if panel.measured.borrow().as_ref() != Some(&key) {
+                return;
+            }
+            if let Ok((free, took)) = answer {
+                panel.free.set(free);
+                panel.round_trip.set(Some(took.as_millis().min(u64::MAX as u128) as u64));
+            }
+            panel.update_status();
+        });
     }
 
     pub fn set_active(&self, active: bool) {

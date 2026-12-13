@@ -113,7 +113,7 @@ Facts about stscp that matter for fixes:
 - Site Manager fields: host, port, username, sign-in (SSH key/ssh-agent, or password), identity file, start folder.
 - Key sites run ssh with BatchMode=yes: nothing can prompt, so a passphrase-protected key must be loaded into ssh-agent.
 - Password sites send the password through SSH_ASKPASS, one attempt per connection.
-- New host keys are accepted automatically (StrictHostKeyChecking=accept-new); changed host keys are refused.
+- New host keys are shown (SHA-256 fingerprint) and saved only after the user confirms them; when stscp cannot check the key first, ssh runs with StrictHostKeyChecking=yes; changed host keys are refused.
 - Settings: parallel transfers (1-4) share one connection; optional gzip for folder transfers.
 - The remote account needs a normal login shell; stscp never uses sudo.
 
@@ -123,7 +123,11 @@ causes and how to tell them apart. At most 180 words, plain text, no headings, n
 
 /// The question sent with `SYSTEM_PROMPT`.
 pub fn prompt(report: &ErrorReport, language: &str) -> String {
-    let mut text = format!("{}\n\nError message:\n{}\n", report.title, report.message.trim());
+    let mut text = format!(
+        "{}\n\nError message:\n{}\n",
+        report.title,
+        crate::untrusted::block("error message shown by stscp", report.message.trim())
+    );
     if let Some(site) = &report.site {
         text.push_str(&format!("\nSite: {site}\n"));
     }

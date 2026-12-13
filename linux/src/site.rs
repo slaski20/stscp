@@ -28,6 +28,37 @@ fn lenient_auth<'de, D: Deserializer<'de>>(deserializer: D) -> Result<AuthMethod
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
+/// What the assistant may do with data from a site (Site Manager > AI).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AiPolicy {
+    /// Claude or Ollama, as chosen in Settings.
+    #[default]
+    Any,
+    /// Only Ollama: nothing from this server goes to a cloud service.
+    LocalOnly,
+    /// No assistant feature works with this server.
+    Off,
+}
+
+impl AiPolicy {
+    pub const ALL: [AiPolicy; 3] = [AiPolicy::Any, AiPolicy::LocalOnly, AiPolicy::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AiPolicy::Any => "Any model (as in Settings)",
+            AiPolicy::LocalOnly => "Only a local model (Ollama)",
+            AiPolicy::Off => "Off: never send data from this server",
+        }
+    }
+}
+
+/// Unknown values fall back to the default instead of failing the file.
+fn lenient<'de, D: Deserializer<'de>, T: Default + serde::de::DeserializeOwned>(deserializer: D) -> Result<T, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 pub fn new_id() -> String {
     gtk::glib::uuid_string_random().to_uppercase()
 }
@@ -51,6 +82,12 @@ pub struct SiteProfile {
     pub remote_path: String,
     /// `ProxyJump` value: jump hosts (`[user@]host[:port]`, comma-separated) to reach the site through.
     pub proxy_jump: String,
+    /// Site Manager > AI.
+    #[serde(deserialize_with = "lenient")]
+    pub ai_policy: AiPolicy,
+    /// `StrictHostKeyChecking=yes`: connect only when the host key is already known (stscp asks
+    /// to confirm a new key first), never accept one silently.
+    pub strict_host_key: bool,
 }
 
 impl Default for SiteProfile {
@@ -65,6 +102,8 @@ impl Default for SiteProfile {
             identity_file: String::new(),
             remote_path: ".".into(),
             proxy_jump: String::new(),
+            ai_policy: AiPolicy::Any,
+            strict_host_key: false,
         }
     }
 }

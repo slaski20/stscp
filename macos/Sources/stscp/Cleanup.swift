@@ -111,7 +111,7 @@ enum Cleanup {
                 ? String(SmartSearch.formatLocalTime(candidate.modified, utcOffsetMinutes: utcOffsetMinutes).prefix(10))
                 : "?"
             let size = candidate.category == .emptyFolder ? "empty" : human(candidate.size)
-            var line = "\(candidate.path)\t\(size)\t\(date)\t\(candidate.category.label)"
+            var line = "\(Untrusted.cleanName(candidate.path))\t\(size)\t\(date)\t\(candidate.category.label)"
             if let group = candidate.group { line += "\tgroup \(group + 1)" }
             return line
         }.joined(separator: "\n")
@@ -215,7 +215,7 @@ enum Cleanup {
     /// Sends the report (built by the scan, exclusions already applied) and asks for a plan.
     static func propose(_ model: any LanguageModel, mode: Mode, report: Report, question: String,
                         language: String) async throws -> ToolAnswer<Plan> {
-        var prompt = report.text
+        var prompt = Untrusted.block(source: "scan of the server by stscp", report.text)
         let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
         if !question.isEmpty { prompt += "\n\nThe user's question: \(question)" }
         prompt += "\n\nReply in the user's language (locale \(language))."

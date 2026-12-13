@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        AIRequestPrompt.install()
     }
 }
 
@@ -125,6 +126,11 @@ struct StscpApp: App {
                 }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
 
+                Button("New File") {
+                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.newFile)
+                }
+                .keyboardShortcut("n", modifiers: [.command, .option])
+
                 Button("Delete") {
                     NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.delete)
                 }
@@ -196,6 +202,14 @@ struct StscpApp: App {
                     NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.logWindow)
                 }
 
+                Button("Show Next AI Request Before Sending") {
+                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.previewNextAIRequest)
+                }
+
+                Button("AI Request Log...") {
+                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.aiRequestLog)
+                }
+
                 Divider()
 
                 Button("Show or Hide the Function Key Bar") {
@@ -232,6 +246,8 @@ enum CommanderAction {
     case rename
     case delete
     case newFolder
+    /// Creates an empty file in the active panel's folder (⌥⌘N); never overwrites.
+    case newFile
     case refresh
     /// Opens Terminal in the active panel's folder: locally, or over SSH for the remote panel.
     case openTerminal
@@ -286,6 +302,10 @@ enum CommanderAction {
     case toggleFunctionBar
     /// Shows this Mac in the right panel instead of a server, or a server again (⌘⇧L).
     case toggleRightPanel
+    /// The AI Request Log window: every request sent to a model, without content.
+    case aiRequestLog
+    /// The next assistant request waits in the Send question, whatever Settings say.
+    case previewNextAIRequest
 }
 
 extension Notification.Name {

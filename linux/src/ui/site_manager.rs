@@ -10,7 +10,7 @@ use std::rc::Rc;
 use gtk::glib;
 use gtk::prelude::*;
 
-use crate::site::{session_passwords, AuthMethod, SiteProfile, SiteStore};
+use crate::site::{session_passwords, AiPolicy, AuthMethod, SiteProfile, SiteStore};
 use crate::ssh_config;
 use crate::ui::dialogs;
 
@@ -27,6 +27,8 @@ struct Fields {
     password_box: gtk::Box,
     password: gtk::PasswordEntry,
     remote_path: gtk::Entry,
+    strict_host_key: gtk::CheckButton,
+    ai_policy: gtk::DropDown,
 }
 
 struct SiteManager {
@@ -176,6 +178,27 @@ pub fn show(
     remote_path.set_placeholder_text(Some("Initial directory (. for home)"));
     form.append(&remote_path);
 
+    form.append(&section_title("Security"));
+    let strict_host_key = gtk::CheckButton::with_label("Strict host key checking");
+    form.append(&strict_host_key);
+    form.append(&caption(
+        "stscp shows the fingerprint of a new server key and asks before trusting it. With strict checking, ssh also \
+         refuses to connect whenever the key is not already in known_hosts, instead of accepting it silently.",
+    ));
+    let policy_labels: Vec<&str> = AiPolicy::ALL.iter().map(|p| p.label()).collect();
+    let ai_policy = gtk::DropDown::from_strings(&policy_labels);
+    let policy_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let policy_label = gtk::Label::new(Some("Assistant (AI)"));
+    policy_label.set_xalign(0.0);
+    ai_policy.set_hexpand(true);
+    policy_row.append(&policy_label);
+    policy_row.append(&ai_policy);
+    form.append(&policy_row);
+    form.append(&caption(
+        "Which model may get data from this server: paths, listings, file samples and logs. For production servers \
+         choose a local model or turn the assistant off.",
+    ));
+
     let form_scroll = gtk::ScrolledWindow::builder()
         .child(&form)
         .hexpand(true)
@@ -228,6 +251,8 @@ pub fn show(
             password_box,
             password,
             remote_path,
+            strict_host_key,
+            ai_policy,
         },
         draft: RefCell::new(SiteProfile::default()),
         placeholder: RefCell::new(None),
@@ -328,6 +353,20 @@ pub fn show(
         });
     }
 
+    {
+        let weak = Rc::downgrade(&manager);
+        manager.fields.strict_host_key.connect_toggled(move |_| {
+            if let Some(manager) = weak.upgrade() {
+                manager.edited();
+            }
+        });
+        let weak = Rc::downgrade(&manager);
+        manager.fields.ai_policy.connect_selected_notify(move |_| {
+            if let Some(manager) = weak.upgrade() {
+                manager.edited();
+            }
+        });
+    }
     for entry in [
         &manager.fields.name,
         &manager.fields.host,
@@ -483,6 +522,8 @@ impl SiteManager {
         f.password_method.set_active(site.auth_method == AuthMethod::Password);
         f.identity.set_text(&site.identity_file);
         f.remote_path.set_text(&site.remote_path);
+        f.strict_host_key.set_active(site.strict_host_key);
+        f.ai_policy.set_selected(AiPolicy::ALL.iter().position(|p| *p == site.ai_policy).unwrap_or(0) as u32);
         f.password.set_text(&session_passwords::get(&site.id).unwrap_or_default());
         *self.draft.borrow_mut() = site;
         self.loading.set(false);
@@ -504,6 +545,8 @@ impl SiteManager {
             draft.auth_method = if f.password_method.is_active() { AuthMethod::Password } else { AuthMethod::Key };
             draft.identity_file = f.identity.text().to_string();
             draft.remote_path = f.remote_path.text().to_string();
+            draft.strict_host_key = f.strict_host_key.is_active();
+            draft.ai_policy = AiPolicy::ALL.get(f.ai_policy.selected() as usize).copied().unwrap_or_default();
             draft.clone()
         };
         if self.placeholder.borrow().as_ref() == Some(&updated) {

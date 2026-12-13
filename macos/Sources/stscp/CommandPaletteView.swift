@@ -23,6 +23,7 @@ enum CommandPalette {
         Command(title: "Rename", keys: "⌘↩", action: .rename, keywords: "name"),
         Command(title: "Rename Items (Batch)", keys: "⇧F2", action: .batchRename, keywords: "rename many regex pattern"),
         Command(title: "New Folder", keys: "⌘⇧N", action: .newFolder, keywords: "mkdir directory create"),
+        Command(title: "New File", keys: "⌥⌘N", action: .newFile, keywords: "touch create empty document"),
         Command(title: "Delete", keys: "⌘⌫", action: .delete, keywords: "remove trash rm"),
         Command(title: "Refresh", keys: "⌘R", action: .refresh, keywords: "reload"),
         Command(title: "Show Hidden Files", keys: "", action: .toggleHidden, keywords: "dotfiles"),
@@ -52,6 +53,9 @@ enum CommandPalette {
         Command(title: "Duplicates and Junk", keys: "", action: .duplicates, keywords: "identical cleanup assistant"),
         Command(title: "What Happened Then? (Logs)", keys: "", action: .logWindow, keywords: "logs time assistant"),
         Command(title: "Activity Summary", keys: "", action: .activitySummary, keywords: "tips statistics"),
+        Command(title: "Show Next AI Request Before Sending", keys: "", action: .previewNextAIRequest,
+                keywords: "privacy preview assistant what is sent"),
+        Command(title: "AI Request Log", keys: "", action: .aiRequestLog, keywords: "privacy tokens cost usage assistant history"),
         Command(title: "Show or Hide the Function Key Bar", keys: "", action: .toggleFunctionBar, keywords: "buttons bottom layout"),
     ]
 

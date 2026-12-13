@@ -5,6 +5,7 @@
 
 mod ai_exclusions;
 mod activity;
+mod ai_log;
 mod ai_preview;
 mod background;
 mod batch_rename;
@@ -14,16 +15,19 @@ mod command_agent;
 mod disk_usage;
 mod drag;
 mod duplicates;
+mod file_kind;
 mod error_help;
 mod folder_sync;
 mod http;
-mod local_copy;
 mod journal;
 mod launchers;
 mod llm;
+mod local_copy;
 mod local_model;
 mod multi_server;
+mod panel_status;
 mod log_window;
+mod markdown;
 mod permissions;
 mod process;
 mod quick_view;
@@ -32,6 +36,7 @@ mod remote_model;
 mod remote_path;
 mod settings;
 mod sha256;
+mod secrets;
 mod site;
 mod smart_search;
 mod sorting;
@@ -39,6 +44,7 @@ mod ssh;
 mod ssh_config;
 mod transfer_queue;
 mod ui;
+mod untrusted;
 mod util;
 mod versions;
 
@@ -55,15 +61,71 @@ use ui::tabs::MainWindow;
 pub const APP_ID: &str = "io.github.slaski20.stscp";
 
 const CSS: &str = r#"
-.stscp-panel.active { background-color: alpha(@theme_selected_bg_color, 0.06); }
+/* Toolbar and function bar: flat strips with hover feedback. */
+.stscp-toolbar { padding: 4px 6px; }
+.stscp-toolbar button.flat, .stscp-function-bar button.flat { border-radius: 6px; padding: 4px 8px; }
+.stscp-toolbar separator { background-color: alpha(@theme_fg_color, 0.10); margin-left: 4px; margin-right: 4px; }
+.stscp-function-bar { padding: 6px 8px; background-color: alpha(@theme_fg_color, 0.03); }
+.stscp-function-bar button.flat:hover { background-color: alpha(@theme_selected_bg_color, 0.12); }
+
+/* Panels: a header strip; the active panel shows an accent line under it. */
+.stscp-panel-header {
+    padding: 10px 10px 9px 10px;
+    background-color: alpha(@theme_fg_color, 0.025);
+    border-bottom: 2px solid transparent;
+}
+.stscp-panel.active .stscp-panel-header {
+    background-color: alpha(@theme_selected_bg_color, 0.08);
+    border-bottom-color: @theme_selected_bg_color;
+}
+.stscp-panel.active { background-color: alpha(@theme_selected_bg_color, 0.02); }
 .stscp-panel.drop-target {
     background-color: alpha(@theme_selected_bg_color, 0.12);
     box-shadow: inset 0 0 0 2px @theme_selected_bg_color;
 }
 .stscp-panel image.accent { color: @theme_selected_bg_color; }
-image.success { color: #2ec27e; }
-image.error { color: #e01b24; }
+.stscp-panel-header .heading { font-weight: 700; }
+entry.stscp-path { font-family: monospace; font-size: 0.92em; }
+.stscp-panel-header entry.search { border-radius: 8px; }
+
+/* File lists: roomier rows, quieter column titles. */
+columnview.data-table > listview > row > cell { padding-top: 5px; padding-bottom: 5px; }
+columnview.data-table > header > button { font-size: 0.88em; font-weight: 600; color: alpha(@theme_fg_color, 0.65); }
+columnview.data-table > listview > row:hover:not(:selected) { background-color: alpha(@theme_fg_color, 0.04); }
+
+/* Transfer list. */
+.stscp-transfers { background-color: alpha(@theme_fg_color, 0.02); }
+
+image.success { color: @success_color; }
+image.error { color: @error_color; }
+
+/* Status line under each panel. */
+.stscp-status {
+    padding: 3px 10px;
+    font-size: 0.86em;
+    color: alpha(@theme_fg_color, 0.72);
+    background-color: alpha(@theme_fg_color, 0.025);
+    border-top: 1px solid alpha(@theme_fg_color, 0.08);
+}
 image.accent { color: @theme_selected_bg_color; }
+.stscp-tile { border-radius: 6px; color: white; }
+.stscp-tile.blue { background-color: #2563eb; }
+.stscp-tile.green { background-color: #059669; }
+.stscp-tile.pink { background-color: #db2777; }
+.stscp-tile.violet { background-color: #7c3aed; }
+.stscp-tile.amber { background-color: #d97706; }
+.stscp-tile.red { background-color: #dc2626; }
+.stscp-tile.slate { background-color: #64748b; }
+.stscp-card {
+    background-color: alpha(@theme_fg_color, 0.03);
+    border: 1px solid alpha(@theme_fg_color, 0.12);
+    border-radius: 8px;
+    padding: 12px;
+}
+.stscp-page-title { font-size: 17px; font-weight: bold; }
+.stscp-settings-title { font-size: 18px; font-weight: bold; }
+.stscp-settings-nav { background: none; padding: 6px; }
+.stscp-settings-nav row { border-radius: 6px; padding: 5px 8px; margin-bottom: 2px; }
 "#;
 
 fn install_style() {
@@ -71,6 +133,7 @@ fn install_style() {
     let provider = gtk::CssProvider::new();
     provider.load_from_data(CSS);
     gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    ui::follow_color_scheme();
     // Running from the source tree: find the icon next to the crate.
     let icons = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/icons");
     if icons.is_dir() {
@@ -113,6 +176,7 @@ fn main() -> glib::ExitCode {
                 });
             }
             app.add_action(&open_settings);
+            ui::ai_requests::install(app, prefs.clone());
 
             let about = gio::SimpleAction::new("about", None);
             {
@@ -151,18 +215,19 @@ fn main() -> glib::ExitCode {
                 ("app.settings", &["<Ctrl>comma"]),
                 ("app.quit", &["<Ctrl>q"]),
                 ("win.view", &["F3"]),
-                ("win.toggle-right-panel", &["<Ctrl><Shift>l"]),
                 ("win.ai-preview", &["<Shift>F3"]),
                 ("win.copy", &["F5"]),
                 ("win.move", &["F6"]),
                 ("win.rename", &["F2", "<Ctrl>Return"]),
                 ("win.new-folder", &["F7", "<Ctrl><Shift>n"]),
+                ("win.new-file", &["<Shift>F4", "<Ctrl><Alt>n"]),
                 ("win.delete", &["F8"]),
                 ("win.refresh", &["<Ctrl>r"]),
                 ("win.toggle-hidden", &["<Ctrl>h"]),
                 ("win.terminal", &["<Ctrl><Shift>t"]),
                 ("win.site-manager", &["<Ctrl><Shift>s"]),
                 ("win.disconnect", &["<Ctrl><Shift>d"]),
+                ("win.toggle-right-panel", &["<Ctrl><Shift>l"]),
                 ("win.focus-local", &["<Ctrl>1"]),
                 ("win.focus-remote", &["<Ctrl>2"]),
                 ("win.shortcuts", &["<Ctrl>question"]),

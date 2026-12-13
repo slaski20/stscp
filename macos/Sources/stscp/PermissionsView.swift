@@ -73,7 +73,7 @@ struct PermissionsView: View {
             if FilePermissions.parse(octal: octalText) == nil {
                 Text("Enter up to four octal digits (0–7), e.g. 644 or 755.")
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Color.errorText)
             }
 
             HStack {

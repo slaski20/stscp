@@ -18,6 +18,7 @@ use gtk::glib;
 
 use crate::activity::TransferRecord;
 use crate::background::blocking;
+use crate::process::{with_cancel, CancelToken};
 use crate::ssh::{Direction, SshSession};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +27,15 @@ pub enum TransferState {
     Running(Option<f64>),
     Completed,
     Failed(String),
+    /// Stopped by the user; a partial copy may remain at the destination, the source is kept.
+    Cancelled,
+}
+
+impl TransferState {
+    /// Queued or running.
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Queued | Self::Running(_))
+    }
 }
 
 pub struct TransferTask {
@@ -41,6 +51,8 @@ pub struct TransferTask {
     state: RefCell<TransferState>,
     /// Shown after “Done”, e.g. “SHA-256 ✓” or “old version kept”.
     notes: RefCell<Vec<String>>,
+    /// Ends the task's running processes when the user cancels it.
+    cancel: CancelToken,
 }
 
 impl TransferTask {
@@ -54,7 +66,28 @@ impl TransferTask {
             local: false,
             state: RefCell::new(TransferState::Queued),
             notes: RefCell::new(Vec::new()),
+            cancel: CancelToken::default(),
         }
+    }
+
+    /// Stops a queued or running transfer; finished ones stay as they are. Returns whether it did.
+    pub fn cancel(&self) -> bool {
+        if !self.state().is_active() {
+            return false;
+        }
+        *self.state.borrow_mut() = TransferState::Cancelled;
+        self.cancel.cancel();
+        true
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(*self.state.borrow(), TransferState::Cancelled)
+    }
+
+    /// `work` with this task's processes ended on cancel; run it on the worker thread.
+    fn cancellable<T>(&self, work: impl FnOnce() -> T + Send + 'static) -> impl FnOnce() -> T + Send + 'static {
+        let token = self.cancel.clone();
+        move || with_cancel(&token, work)
     }
 
     pub fn notes(&self) -> Vec<String> {
@@ -69,8 +102,11 @@ impl TransferTask {
         self.state.borrow().clone()
     }
 
+    /// A cancelled transfer stays cancelled, whatever its interrupted steps report afterwards.
     pub fn set_state(&self, state: TransferState) {
-        *self.state.borrow_mut() = state;
+        if !self.is_cancelled() {
+            *self.state.borrow_mut() = state;
+        }
     }
 
     /// Progress never reopens a finished or failed transfer.
@@ -108,6 +144,10 @@ pub struct TransferQueue {
     verify: Cell<bool>,
     /// Told about every saved version (session, path, version), so the window can log it for Undo.
     on_overwrite: RefCell<Option<OverwriteFn>>,
+    /// Listeners run once per main-loop turn however many changes came in, so thousands of
+    /// queued files do not rebuild the transfer list thousands of times.
+    notify_pending: Cell<bool>,
+    this: std::rc::Weak<Self>,
 }
 
 pub type OverwriteFn = Rc<dyn Fn(&Arc<SshSession>, &str, String)>;
@@ -155,7 +195,7 @@ pub fn describe_trash_error(error: &glib::Error) -> String {
 
 impl TransferQueue {
     pub fn new(max_concurrent: usize, trash: TrashFn) -> Rc<Self> {
-        Rc::new(Self {
+        Rc::new_cyclic(|this| Self {
             tasks: RefCell::new(Vec::new()),
             max_concurrent: Cell::new(max_concurrent),
             pending: RefCell::new(VecDeque::new()),
@@ -167,6 +207,8 @@ impl TransferQueue {
             keep_versions: Cell::new(true),
             verify: Cell::new(true),
             on_overwrite: RefCell::new(None),
+            notify_pending: Cell::new(false),
+            this: this.clone(),
         })
     }
 
@@ -186,7 +228,7 @@ impl TransferQueue {
             return true;
         }
         let (session, local, remote) = (session.clone(), local.to_path_buf(), remote.to_string());
-        match blocking(move || compare_checksums(&session, &local, &remote)).await {
+        match blocking(task.cancellable(move || compare_checksums(&session, &local, &remote))).await {
             Ok(Checksum::Match) => {
                 task.add_note("SHA-256 ✓");
                 true
@@ -215,10 +257,47 @@ impl TransferQueue {
     }
 
     fn notify(&self) {
-        let listeners: Vec<Rc<dyn Fn()>> = self.listeners.borrow().clone();
-        for listener in listeners {
-            listener();
+        if self.notify_pending.replace(true) {
+            return;
         }
+        let this = self.this.clone();
+        glib::MainContext::ref_thread_default().spawn_local(async move {
+            let Some(queue) = this.upgrade() else { return };
+            queue.notify_pending.set(false);
+            let listeners: Vec<Rc<dyn Fn()>> = queue.listeners.borrow().clone();
+            for listener in listeners {
+                listener();
+            }
+        });
+    }
+
+    /// Cancels one queued or running transfer.
+    pub fn cancel(&self, id: u64) {
+        let task = self.tasks.borrow().iter().find(|t| t.id == id).cloned();
+        if task.is_some_and(|t| t.cancel()) {
+            self.notify();
+        }
+    }
+
+    /// Cancels every queued and running transfer.
+    pub fn cancel_all(&self) {
+        let tasks = self.tasks();
+        let mut any = false;
+        for task in &tasks {
+            any |= task.cancel();
+        }
+        if any {
+            self.notify();
+        }
+    }
+
+    /// Ends a job whose task was cancelled meanwhile; the caller returns when this is true.
+    fn stopped(&self, task: &TransferTask) -> bool {
+        if task.is_cancelled() {
+            self.notify();
+            return true;
+        }
+        false
     }
 
     pub fn set_max_concurrent(self: &Rc<Self>, value: usize) {
@@ -293,19 +372,27 @@ impl TransferQueue {
             error: None,
         };
         self.enqueue(Box::pin(async move {
+            if task.is_cancelled() {
+                return;
+            }
             task.set_state(TransferState::Running(total.map(|_| 0.0)));
             let started = Instant::now();
             queue.notify();
             // The file about to be replaced is kept as a version, so the overwrite can be undone.
             if !is_directory && queue.keep_versions.get() {
                 let (worker, remote) = (session.clone(), remote_path.clone());
-                match blocking(move || worker.save_version(&remote)).await {
+                match blocking(task.cancellable(move || worker.save_version(&remote))).await {
+                    // Recorded even when cancelled meanwhile, so Undo can still restore it.
                     Ok(Some(version)) => {
                         task.add_note("old version kept");
                         let handler = queue.on_overwrite.borrow().clone();
                         if let Some(handler) = handler {
                             handler(&session, &remote_path, version);
                         }
+                    }
+                    _ if queue.stopped(&task) => {
+                        completion();
+                        return;
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -329,16 +416,28 @@ impl TransferQueue {
             let result = {
                 let (session, local, remote) =
                     (session.clone(), local_path.to_string_lossy().into_owned(), remote_path.clone());
-                blocking(move || session.upload_excluding(&local, &remote, is_directory, compress, &exclude)).await
+                blocking(task.cancellable(move || {
+                    session.upload_excluding(&local, &remote, is_directory, compress, &exclude)
+                }))
+                .await
             };
             done.set(true);
+            if queue.stopped(&task) {
+                completion();
+                return;
+            }
             if let Err(error) = result {
                 task.set_state(TransferState::Failed(error.to_string()));
                 queue.remember(record, &task, started);
                 queue.notify();
                 return;
             }
-            if !is_directory && !queue.verify_copy(&task, &session, &local_path, &remote_path).await {
+            let trusted = is_directory || queue.verify_copy(&task, &session, &local_path, &remote_path).await;
+            if queue.stopped(&task) {
+                completion();
+                return;
+            }
+            if !trusted {
                 queue.remember(record, &task, started);
                 queue.notify();
                 completion();
@@ -393,6 +492,9 @@ impl TransferQueue {
             error: None,
         };
         self.enqueue(Box::pin(async move {
+            if task.is_cancelled() {
+                return;
+            }
             let started = Instant::now();
             task.set_state(TransferState::Running(total.map(|_| 0.0)));
             queue.notify();
@@ -407,16 +509,28 @@ impl TransferQueue {
             let result = {
                 let (session, local, remote) =
                     (session.clone(), local_path.to_string_lossy().into_owned(), remote_path.clone());
-                blocking(move || session.download_excluding(&remote, &local, is_directory, compress, &exclude)).await
+                blocking(task.cancellable(move || {
+                    session.download_excluding(&remote, &local, is_directory, compress, &exclude)
+                }))
+                .await
             };
             done.set(true);
+            if queue.stopped(&task) {
+                completion();
+                return;
+            }
             if let Err(error) = result {
                 task.set_state(TransferState::Failed(error.to_string()));
                 queue.remember(record, &task, started);
                 queue.notify();
                 return;
             }
-            if !is_directory && !queue.verify_copy(&task, &session, &local_path, &remote_path).await {
+            let trusted = is_directory || queue.verify_copy(&task, &session, &local_path, &remote_path).await;
+            if queue.stopped(&task) {
+                completion();
+                return;
+            }
+            if !trusted {
                 queue.remember(record, &task, started);
                 queue.notify();
                 completion();
@@ -471,12 +585,20 @@ impl TransferQueue {
         self.notify();
         let queue = self.clone();
         self.enqueue(Box::pin(async move {
+            if task.is_cancelled() {
+                completion(Some("Cancelled.".into()));
+                return;
+            }
             task.set_state(TransferState::Running(None));
             queue.notify();
             let result = {
                 let (source, target, path, folder) = (source.clone(), target.clone(), source_path.clone(), target_folder.clone());
-                blocking(move || source.relay_to(&target, &path, &folder, compress)).await
+                blocking(task.cancellable(move || source.relay_to(&target, &path, &folder, compress))).await
             };
+            if queue.stopped(&task) {
+                completion(Some("Cancelled.".into()));
+                return;
+            }
             if let Err(error) = result {
                 task.set_state(TransferState::Failed(error.to_string()));
                 queue.notify();
@@ -486,7 +608,10 @@ impl TransferQueue {
             if !is_directory && queue.verify.get() {
                 let copy = crate::remote_path::join(&target_folder, &crate::remote_path::name(&source_path));
                 let (source, target, path) = (source.clone(), target.clone(), source_path.clone());
-                let sums = blocking(move || Ok::<_, crate::ssh::SshError>((source.sha256(&path)?, target.sha256(&copy)?))).await;
+                let sums = blocking(task.cancellable(move || {
+                    Ok::<_, crate::ssh::SshError>((source.sha256(&path)?, target.sha256(&copy)?))
+                }))
+                .await;
                 match sums {
                     Ok((Some(a), Some(b))) if a == b => task.add_note("SHA-256 ✓"),
                     Ok((Some(_), Some(_))) => task.set_state(TransferState::Failed(MISMATCH.into())),
@@ -495,6 +620,10 @@ impl TransferQueue {
                         task.set_state(TransferState::Failed(format!("Copied, but the copy could not be verified: {error}")))
                     }
                 }
+            }
+            if queue.stopped(&task) {
+                completion(Some("Cancelled.".into()));
+                return;
             }
             queue.finish(&task);
             completion(match task.state() {
@@ -528,6 +657,9 @@ impl TransferQueue {
         let total = if is_directory { None } else { local_file_size(&source) };
         let queue = self.clone();
         self.enqueue(Box::pin(async move {
+            if task.is_cancelled() {
+                return;
+            }
             task.set_state(TransferState::Running(None));
             queue.notify();
             if move_source {
@@ -540,8 +672,12 @@ impl TransferQueue {
             }
             let result = {
                 let (from, to) = (source.clone(), destination.clone());
-                blocking(move || crate::local_copy::copy(&from, &to, &exclude)).await
+                blocking(task.cancellable(move || crate::local_copy::copy(&from, &to, &exclude))).await
             };
+            if queue.stopped(&task) {
+                completion();
+                return;
+            }
             if let Err(error) = result {
                 task.set_state(TransferState::Failed(error));
                 queue.notify();
@@ -550,13 +686,17 @@ impl TransferQueue {
             }
             if !is_directory && queue.verify.get() {
                 let (from, to) = (source.clone(), destination.clone());
-                let sums = blocking(move || {
+                let sums = blocking(task.cancellable(move || {
                     let sum = |path: &std::path::Path| {
                         crate::sha256::file(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))
                     };
                     Ok::<_, String>((sum(&from)?, sum(&to)?))
-                })
+                }))
                 .await;
+                if queue.stopped(&task) {
+                    completion();
+                    return;
+                }
                 match sums {
                     Ok((a, b)) if a == b => task.add_note("SHA-256 ✓"),
                     Ok(_) => {
@@ -614,11 +754,10 @@ impl TransferQueue {
         self.notify();
     }
 
-    /// Removes done and failed transfers; queued and running ones stay. An empty queue hides the panel.
+    /// Removes done, failed and cancelled transfers; queued and running ones stay. An empty
+    /// queue hides the panel.
     pub fn clear_finished(&self) {
-        self.tasks
-            .borrow_mut()
-            .retain(|t| matches!(t.state(), TransferState::Queued | TransferState::Running(_)));
+        self.tasks.borrow_mut().retain(|t| t.state().is_active());
         self.notify();
     }
 
@@ -916,6 +1055,75 @@ mod tests {
             .find(|c| c.executable == ssh_path() && c.arguments.contains(&"'/bin/rm'".to_string()))
             .expect("remote source removed");
         assert!(removal.arguments.ends_with(&["'/bin/rm'".into(), "'-f'".into(), "'--'".into(), "'/srv/a.bin'".into()]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancel_all_stops_the_running_transfer_and_skips_the_queued_ones() {
+        let dir = std::env::temp_dir().join(format!("stscp-cancel-{}", crate::site::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // scp runs until its transfer is cancelled, as a real one would be ended by SIGTERM.
+        let stub = Stub::new(|exe, _| {
+            if exe == scp_path() {
+                for _ in 0..500 {
+                    if crate::process::cancelled() {
+                        return ProcessResult::new(143, "", "Terminated");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            ProcessResult::new(0, "", "")
+        });
+        let session = stub.session();
+        session.connect(&profile(), None).unwrap();
+        let finished = Rc::new(Cell::new(0));
+        run_local(async {
+            let queue = TransferQueue::new(1, no_trash());
+            queue.set_safety(false, false);
+            for name in ["a.bin", "b.bin", "c.bin"] {
+                let f = finished.clone();
+                queue.enqueue_download(session.clone(), format!("/srv/{name}"), dir.join(name), Some(42), false, true, false,
+                                       Vec::new(), move || f.set(f.get() + 1));
+            }
+            wait_until(|| matches!(queue.tasks()[0].state(), TransferState::Running(_))).await;
+            queue.cancel_all();
+            wait_until(|| queue.running_count() == 0).await;
+            let states: Vec<TransferState> = queue.tasks().iter().map(|t| t.state()).collect();
+            assert_eq!(states, [TransferState::Cancelled, TransferState::Cancelled, TransferState::Cancelled]);
+            assert!(queue.history().is_empty());
+            queue.clear_finished();
+            assert!(queue.tasks().is_empty());
+        });
+        assert_eq!(finished.get(), 1, "only the started transfer reloads its panels");
+        let calls = stub.calls();
+        assert_eq!(calls.iter().filter(|c| c.executable == scp_path()).count(), 1);
+        // A cancelled move never removes its source.
+        assert!(!calls.iter().any(|c| c.arguments.contains(&"'/bin/rm'".to_string())));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_one_transfer_leaves_the_others() {
+        let stub = Stub::new(|_, _| ProcessResult::new(0, "", ""));
+        let session = stub.session();
+        session.connect(&profile(), None).unwrap();
+        let dir = std::env::temp_dir().join(format!("stscp-cancel1-{}", crate::site::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        run_local(async {
+            let queue = TransferQueue::new(1, no_trash());
+            queue.set_safety(false, false);
+            for name in ["a", "b"] {
+                queue.enqueue_download(session.clone(), format!("/srv/{name}"), dir.join(name), None, false, false, false,
+                                       Vec::new(), || {});
+            }
+            let second = queue.tasks()[1].id;
+            queue.cancel(second);
+            wait_until(|| queue.running_count() == 0 && queue.tasks()[0].state() == TransferState::Completed).await;
+            assert_eq!(queue.tasks()[1].state(), TransferState::Cancelled);
+            // Finished transfers cannot be cancelled.
+            assert!(!queue.tasks()[0].cancel());
+            assert_eq!(queue.tasks()[0].state(), TransferState::Completed);
+        });
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

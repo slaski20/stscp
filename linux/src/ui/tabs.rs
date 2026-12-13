@@ -17,6 +17,8 @@ use crate::site::SiteStore;
 use crate::ssh::SshSession;
 use crate::ui::window::{CommanderWindow, ACTIONS};
 
+type TabAction = fn(&Rc<MainWindow>);
+
 pub struct MainWindow {
     pub window: gtk::ApplicationWindow,
     notebook: gtk::Notebook,
@@ -64,6 +66,12 @@ impl MainWindow {
                 }
                 glib::Propagation::Proceed
             });
+        }
+        // The window owns its MainWindow: actions and signals hold only weak references, and the
+        // callers drop the returned Rc. The cycle ends when the window is destroyed.
+        {
+            let keep = RefCell::new(Some(main.clone()));
+            main.window.connect_destroy(move |_| drop(keep.borrow_mut().take()));
         }
         main.add_tab();
         main.window.present();
@@ -153,7 +161,7 @@ impl MainWindow {
             });
             self.window.add_action(&simple);
         }
-        let tab_actions: [(&str, fn(&Rc<MainWindow>)); 4] = [
+        let tab_actions: [(&str, TabAction); 4] = [
             ("new-tab", |m| m.add_tab()),
             ("close-tab", |m| {
                 if let Some(tab) = m.current() {

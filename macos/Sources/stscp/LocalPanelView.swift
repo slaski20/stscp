@@ -24,6 +24,8 @@ struct LocalPanelView: View {
 
     @State private var isDropTargeted = false
     @State private var pathFieldText = ""
+    /// Free bytes on the disk of the current folder, for the status line.
+    @State private var freeBytes: Int64?
 
     private let sizeFormatter = ByteCountFormatter()
     private let dateFormatter: DateFormatter = {
@@ -47,12 +49,18 @@ struct LocalPanelView: View {
         ) {
             VStack(spacing: 0) {
                 header
-                Divider()
+                    .background(isActive ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.025))
+                Rectangle()
+                    .fill(isActive ? Color.accentColor : Color(nsColor: .separatorColor))
+                    .frame(height: isActive ? 2 : 1)
                 columnHeader
                 Divider()
                 fileList
+                Divider()
+                statusBar
             }
-            .background(isActive ? Color.accentColor.opacity(0.06) : Color.clear)
+            .task(id: model.currentURL) { freeBytes = Self.freeSpace(at: model.currentURL) }
+            .background(isActive ? Color.accentColor.opacity(0.02) : Color.clear)
             .overlay(isDropTargeted ? Color.accentColor.opacity(0.12) : Color.clear)
             .border(isDropTargeted ? Color.accentColor : Color.clear, width: 2)
             .contentShape(Rectangle())
@@ -94,7 +102,7 @@ struct LocalPanelView: View {
 
                 TextField("Path", text: $pathFieldText, onCommit: navigateToTypedPath)
                     .textFieldStyle(.plain)
-                    .font(.callout)
+                    .font(.system(.callout, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .onAppear { pathFieldText = model.currentURL.path }
@@ -149,6 +157,30 @@ struct LocalPanelView: View {
         .font(.caption)
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
+    }
+
+    /// Items, selection and free space (see `PanelStatus`).
+    private var statusBar: some View {
+        let selected = model.selectedItems.map { (isDirectory: $0.isDirectory, size: $0.size) }
+        let totals = PanelStatus.selectionTotals(selected)
+        let count = model.visibleItems.filter { !$0.isParentNavigation }.count
+        let text = PanelStatus.summary(items: count, selected: totals.count, selectedBytes: totals.bytes, free: freeBytes,
+                                       size: { sizeFormatter.string(fromByteCount: $0) })
+        return Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 3)
+            .background(Color.primary.opacity(0.025))
+    }
+
+    private static func freeSpace(at url: URL) -> Int64? {
+        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 { return important }
+        return values?.volumeAvailableCapacity.map { Int64($0) }
     }
 
     private var fileList: some View {
@@ -212,9 +244,13 @@ struct LocalPanelView: View {
             Button("Reveal in Finder") { reveal(item) }
             Button("Copy Path") { copyPath(item) }
             if !item.isParentNavigation {
+                Button("Rename…") { run(.rename, on: item) }
                 Button("Permissions…") { changePermissions(item) }
                 Button("Send to Servers…") { run(.sendToServers, on: item) }
             }
+            Divider()
+            Button("New Folder…") { runInFolder(.newFolder) }
+            Button("New File…") { runInFolder(.newFile) }
             Divider()
             Button("Go to Parent") { model.goParent() }
         }
@@ -262,6 +298,12 @@ struct LocalPanelView: View {
     }
 
     /// Selects the right-clicked item (unless it is part of the selection) and runs a window command on it.
+    /// Runs a window command on this panel's folder (New Folder, New File).
+    private func runInFolder(_ action: CommanderAction) {
+        onActivate()
+        NotificationCenter.default.post(name: .commanderAction, object: action)
+    }
+
     private func run(_ action: CommanderAction, on item: LocalFileItem) {
         if !model.selection.contains(item.id) { model.selection = [item.id] }
         onActivate()
@@ -292,7 +334,7 @@ struct LocalPanelView: View {
 
     private func iconName(for item: LocalFileItem) -> String {
         if item.isParentNavigation { return "arrowshape.turn.up.left.fill" }
-        return item.isDirectory ? "folder.fill" : "doc"
+        return item.isDirectory ? "folder.fill" : FileKind.of(item.name).systemImage
     }
 
     private func sizeText(for item: LocalFileItem) -> String {

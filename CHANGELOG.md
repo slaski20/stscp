@@ -4,15 +4,29 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-
-## [Unreleased]
+## [0.3.0] - 2026-12-12
 
 ### Added
 
-- Two local folders: the right panel can show this computer instead of a server (⌘⇧L /
-  Ctrl+Shift+L, or This Mac / This Computer in the disconnected panel). F5/F6 and drag and drop
-  copy and move between the two folders through the transfer list, with the overwrite question,
-  SHA-256 checks and moves to the Trash; Compare & Sync compares the two folders.
+- Two local folders side by side (⌘⇧L / Ctrl+Shift+L).
+- New File (⌥⌘N / Ctrl+Alt+N).
+- Safer assistant:
+  - protection against prompt injection;
+  - see each request before sending;
+  - request log and daily token limit;
+  - per-site choice: any model, local only, or off.
+- Host key confirmation before the first connection.
+- Status line, file icons and Markdown in Quick View.
+
+### Changed
+
+- Refreshed look and Settings in pages.
+- Better hiding of secrets sent to the assistant.
+
+### Fixed
+
+- Ubuntu: window commands and shortcuts did nothing.
+- Permissions… no longer reports success when `chmod` is ignored.
 
 ## [0.2.0] - 2026-12-05
 

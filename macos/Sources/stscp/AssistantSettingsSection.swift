@@ -6,10 +6,18 @@ import SwiftUI
 /// Settings for the command bar and Explain: Claude (API key) or a local Ollama model (port of
 /// the assistant part of `settings_window.rs`). Explanations live in the README.
 struct AssistantSettingsSection: View {
+    /// Which page shows the section: the model, or what is sent and how much.
+    enum Part { case model, privacy }
+
+    var part: Part = .model
+
     @AppStorage(AssistantSettings.providerKey) private var provider = AssistantSettings.Provider.claude.rawValue
     @AppStorage(AssistantSettings.ollamaURLKey) private var ollamaURL = AssistantSettings.defaultOllamaURL
     @AppStorage(AssistantSettings.ollamaModelKey) private var ollamaModel = ""
     @AppStorage(AssistantSettings.exclusionsKey) private var exclusionsText = AIExclusions.defaultPatterns.joined(separator: "\n")
+    @AppStorage(AssistantSettings.askBeforeSendingKey) private var askBeforeSending = false
+    @AppStorage(AssistantSettings.dailyTokenLimitKey) private var dailyTokenLimit = 0
+    @AppStorage(AssistantSettings.allowInsecureOllamaKey) private var allowInsecureOllama = false
 
     @State private var keyText = ""
     @State private var keyNote: String?
@@ -20,6 +28,14 @@ struct AssistantSettingsSection: View {
     @State private var isLoadingModels = false
 
     var body: some View {
+        if part == .model {
+            modelSection
+        } else {
+            privacySections
+        }
+    }
+
+    private var modelSection: some View {
         Section {
             Picker("Model", selection: $provider) {
                 Text("Claude (\(ClaudeAPI.model))").tag(AssistantSettings.Provider.claude.rawValue)
@@ -31,19 +47,45 @@ struct AssistantSettingsSection: View {
                 claudeFields
             }
         } header: {
-            Text("Assistant (command bar ⌘K and Explain)")
+            SettingsCardHeader(title: "Model", symbol: "sparkles", color: SettingsPage.assistant.color)
         } footer: {
             Text("Details and what is sent where: see docs/assistant.md and docs/privacy.md.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+    }
 
+    @ViewBuilder
+    private var privacySections: some View {
         Section {
             TextEditor(text: $exclusionsText)
                 .font(.system(.body, design: .monospaced))
                 .frame(minHeight: 110)
         } header: {
-            Text("Never send to the AI")
+            SettingsCardHeader(title: "Never send to the AI", symbol: "hand.raised.fill", color: .red)
+        } footer: {
+            Text("One pattern per line. Matching paths, names and content stay on this computer.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+
+        Section {
+            Toggle("Show each request before sending", isOn: $askBeforeSending)
+            TextField("Daily token limit (0 = none)", value: $dailyTokenLimit, formatter: NumberFormatter())
+            HStack {
+                Text(AIRequestLogView.todayText(log: .shared, limit: dailyTokenLimit))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("AI Request Log…") { AIRequestLogView.show() }
+            }
+        } header: {
+            SettingsCardHeader(title: "Requests to the AI", symbol: "paperplane.fill", color: SettingsPage.assistant.color)
+        } footer: {
+            Text("stscp shows exactly what goes to the model and waits for Send. To check just one request, use "
+                + "✦ AI > Show Next Request Before Sending.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -108,6 +150,15 @@ struct AssistantSettingsSection: View {
     @ViewBuilder
     private var ollamaFields: some View {
         TextField("Server", text: $ollamaURL, prompt: Text(AssistantSettings.defaultOllamaURL))
+        // Plain http:// to another computer crosses the network unencrypted.
+        if let url = try? OllamaModel.baseURL(ollamaURL), OllamaModel.isInsecure(url) {
+            Text("This server is on another computer and the address uses http://, so paths, file samples and logs "
+                + "would cross the network unencrypted. Prefer https:// or an SSH tunnel to localhost.")
+                .font(.caption)
+                .foregroundStyle(Color.errorText)
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle("Allow unencrypted http:// to this server anyway", isOn: $allowInsecureOllama)
+        }
         HStack {
             TextField("Model", text: $ollamaModel, prompt: Text("with tool support, e.g. qwen3:8b"))
             Menu("Installed") {

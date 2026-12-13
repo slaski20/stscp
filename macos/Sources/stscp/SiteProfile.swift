@@ -10,6 +10,27 @@ enum AuthMethod: String, Codable, Hashable, Sendable, CaseIterable {
     case password
 }
 
+/// What the assistant may do with data from a site (Site Manager > AI). The raw values match
+/// the Linux build.
+enum AIPolicy: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    /// Claude or Ollama, as chosen in Settings.
+    case any
+    /// Only Ollama: nothing from this server goes to a cloud service.
+    case localOnly
+    /// No assistant feature works with this server.
+    case off
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .any: return "Any model (as in Settings)"
+        case .localOnly: return "Only a local model (Ollama)"
+        case .off: return "Off: never send data from this server"
+        }
+    }
+}
+
 struct SiteProfile: Identifiable, Codable, Hashable, Sendable {
     var id: UUID = UUID()
     var name: String = "New Site"
@@ -21,6 +42,11 @@ struct SiteProfile: Identifiable, Codable, Hashable, Sendable {
     var remotePath: String = "."
     /// `ProxyJump` value: jump hosts (`[user@]host[:port]`, comma-separated) to reach the site through.
     var proxyJump: String = ""
+    /// Site Manager > AI.
+    var aiPolicy: AIPolicy = .any
+    /// `StrictHostKeyChecking=yes`: connect only when the host key is already known (stscp asks to
+    /// confirm a new key first), never accept one silently.
+    var strictHostKey: Bool = false
 
     var isValid: Bool {
         let invalid = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
@@ -56,6 +82,8 @@ extension SiteProfile {
         identityFile = try container.decodeIfPresent(String.self, forKey: .identityFile) ?? defaults.identityFile
         remotePath = try container.decodeIfPresent(String.self, forKey: .remotePath) ?? defaults.remotePath
         proxyJump = try container.decodeIfPresent(String.self, forKey: .proxyJump) ?? defaults.proxyJump
+        aiPolicy = (try? container.decodeIfPresent(AIPolicy.self, forKey: .aiPolicy)) ?? defaults.aiPolicy
+        strictHostKey = (try? container.decodeIfPresent(Bool.self, forKey: .strictHostKey)) ?? defaults.strictHostKey
     }
 }
 
