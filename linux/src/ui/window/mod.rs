@@ -15,7 +15,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 
 use crate::llm::Feature;
-use crate::site::AiPolicy;
+use crate::site::{session_passwords, AiPolicy, AuthMethod, SiteProfile};
 use crate::ai_exclusions::AiExclusions;
 use crate::background::blocking;
 use crate::claude;
@@ -23,6 +23,7 @@ use crate::command_agent::{self, ActionKind, AgentContext, LiveWorkspace, PlanIt
 use crate::drag::{LocalEntry, RemoteEntry, RemotePayload};
 use crate::error_help::{self, ErrorReport};
 use crate::journal;
+use crate::last_folders::{Folders, LastFolders};
 use crate::launchers;
 use crate::local_model::LocalPanelModel;
 use crate::remote_model::{RemoteFileItem, RemotePanelModel};
@@ -35,6 +36,7 @@ use crate::remote_edit::EditedFile;
 use crate::transfer_queue::{trash_with_gio, TransferQueue, TransferState, TransferTask};
 use crate::ui::dialogs::{self, ButtonStyle};
 use crate::ui::panels::{LocalPanel, PanelHooks, RemotePanel};
+use crate::transfer_store::TransferStore;
 use crate::ui::transfer_view::TransferView;
 use crate::smart_search::SearchContext;
 use crate::ui::ai_preview::{self, PreviewFile};
@@ -46,6 +48,7 @@ use crate::util::name_list;
 
 mod assistant;
 mod file_tools;
+mod resume;
 mod secondary;
 mod servers;
 mod transfers;
@@ -139,10 +142,12 @@ pub enum Action {
     ToggleFunctionBar,
     /// Shows this computer in the right panel instead of a server, or a server again (Ctrl+Shift+L).
     ToggleRightPanel,
+    /// Turns the active panel's path into a text field (Ctrl+L).
+    EditPath,
 }
 
 /// The window actions that run an `Action` on the tab in front.
-pub const ACTIONS: [(&str, Action); 34] = [
+pub const ACTIONS: [(&str, Action); 35] = [
     ("permissions", Action::ChangePermissions),
     ("compare-folders", Action::CompareFolders),
     ("edit", Action::EditFile),
@@ -177,6 +182,7 @@ pub const ACTIONS: [(&str, Action); 34] = [
     ("send-many", Action::SendToServers),
     ("toggle-function-bar", Action::ToggleFunctionBar),
     ("toggle-right-panel", Action::ToggleRightPanel),
+    ("edit-path", Action::EditPath),
 ];
 
 /// One upload, download or local copy, with whether its destination already exists.
@@ -275,6 +281,15 @@ pub struct CommanderWindow {
     queue: Rc<TransferQueue>,
     settings: Rc<Settings>,
     sites: Rc<RefCell<SiteStore>>,
+    transfer_store: Rc<TransferStore>,
+    last_folders: LastFolders,
+    /// The connection `follow_connection` has seen.
+    known_connection: Cell<u64>,
+    /// The saved site whose folders are remembered while connected, and what was written last.
+    remembered_site: RefCell<Option<String>>,
+    remembered: RefCell<Option<(String, Folders)>>,
+    /// Transfers to resume once their server is connected.
+    resume_when_connected: RefCell<Vec<Rc<TransferTask>>>,
     active: Cell<Side>,
     hidden: gtk::ToggleButton,
     disconnect: gtk::Button,
@@ -351,7 +366,12 @@ type WindowCallback = Box<dyn Fn(&Rc<CommanderWindow>)>;
 
 impl CommanderWindow {
     /// One tab of `window` (see `tabs::MainWindow`); its `root` goes into the tab.
-    pub fn new(window: &gtk::ApplicationWindow, settings: Rc<Settings>, sites: Rc<RefCell<SiteStore>>) -> Rc<Self> {
+    pub fn new(
+        window: &gtk::ApplicationWindow,
+        settings: Rc<Settings>,
+        sites: Rc<RefCell<SiteStore>>,
+        transfer_store: Rc<TransferStore>,
+    ) -> Rc<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let window = window.clone();
@@ -412,18 +432,20 @@ impl CommanderWindow {
         quick_toggle.set_tooltip_text(Some("Show the selected text file, log or image below the panels (Ctrl+Y)"));
         // One button for the assistant instead of three.
         let assistant = gio::Menu::new();
-        assistant.append(Some("Command Bar (Ctrl+K)"), Some("win.command-bar"));
-        assistant.append(Some("Smart Search (Ctrl+Shift+F)"), Some("win.smart-search"));
-        assistant.append(Some("AI Preview (Shift+F3)"), Some("win.ai-preview"));
+        assistant.append(Some("Command Bar…"), Some("win.command-bar"));
+        assistant.append(Some("Smart Search…"), Some("win.smart-search"));
+        assistant.append(Some("AI Preview…"), Some("win.ai-preview"));
         let server_tools = gio::Menu::new();
         server_tools.append(Some("What Takes Space on the Server?…"), Some("win.server-space"));
         server_tools.append(Some("Duplicates and Junk…"), Some("win.duplicates"));
         server_tools.append(Some("What Happened Then? (Logs)…"), Some("win.log-window"));
-        assistant.append_section(None, &server_tools);
-        let transparency = gio::Menu::new();
-        transparency.append(Some("Show Next Request Before Sending"), Some("app.ai-preview-next"));
-        transparency.append(Some("AI Request Log…"), Some("app.ai-requests"));
-        assistant.append_section(None, &transparency);
+        let privacy = gio::Menu::new();
+        privacy.append(Some("Show Next Request Before Sending"), Some("app.ai-preview-next"));
+        privacy.append(Some("AI Request Log…"), Some("app.ai-requests"));
+        let more = gio::Menu::new();
+        more.append_submenu(Some("Server Tools"), &server_tools);
+        more.append_submenu(Some("Privacy"), &privacy);
+        assistant.append_section(None, &more);
         let ai_button = gtk::MenuButton::new();
         ai_button.set_label("✦ AI");
         ai_button.set_menu_model(Some(&assistant));
@@ -431,28 +453,33 @@ impl CommanderWindow {
         ai_button.set_tooltip_text(Some("Assistant: command bar, smart search, AI preview and server tools"));
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
+        // Everyday items at the top level, the rest in submenus by what they work on.
         let menu = gio::Menu::new();
         let section = gio::Menu::new();
         section.append(Some("New Tab"), Some("win.new-tab"));
         section.append(Some("New Window"), Some("app.new-window"));
         section.append(Some("All Commands…"), Some("win.palette"));
-        section.append(Some("Right Panel: This Computer or Server"), Some("win.toggle-right-panel"));
+        menu.append_section(None, &section);
+        let files = gio::Menu::new();
+        files.append(Some("Compare & Sync Folders…"), Some("win.compare-folders"));
+        files.append(Some("Rename Items…"), Some("win.batch-rename"));
+        files.append(Some("Permissions…"), Some("win.permissions"));
+        let servers = gio::Menu::new();
+        servers.append(Some("Copy to Another Server…"), Some("win.relay"));
+        servers.append(Some("Send to Servers…"), Some("win.send-many"));
+        servers.append(Some("Versions of This File…"), Some("win.versions"));
+        servers.append(Some("Operation Log"), Some("win.operation-log"));
+        servers.append(Some("Activity Summary…"), Some("win.activity-summary"));
+        servers.append(Some("Empty Server Trash…"), Some("win.empty-trash"));
+        let view = gio::Menu::new();
+        view.append(Some("Right Panel: This Computer or Server"), Some("win.toggle-right-panel"));
+        view.append(Some("Function Key Bar"), Some("win.toggle-function-bar"));
+        let section = gio::Menu::new();
+        section.append_submenu(Some("Files"), &files);
+        section.append_submenu(Some("Servers"), &servers);
+        section.append_submenu(Some("Window"), &view);
         menu.append_section(None, &section);
         let section = gio::Menu::new();
-        section.append(Some("Compare & Sync Folders…"), Some("win.compare-folders"));
-        section.append(Some("Rename Items…"), Some("win.batch-rename"));
-        section.append(Some("Permissions…"), Some("win.permissions"));
-        section.append(Some("Versions of This File…"), Some("win.versions"));
-        section.append(Some("Copy to Another Server…"), Some("win.relay"));
-        section.append(Some("Send to Servers…"), Some("win.send-many"));
-        menu.append_section(None, &section);
-        let section = gio::Menu::new();
-        section.append(Some("Operation Log"), Some("win.operation-log"));
-        section.append(Some("Activity Summary…"), Some("win.activity-summary"));
-        section.append(Some("Empty Server Trash…"), Some("win.empty-trash"));
-        menu.append_section(None, &section);
-        let section = gio::Menu::new();
-        section.append(Some("Function Key Bar"), Some("win.toggle-function-bar"));
         section.append(Some("Settings"), Some("app.settings"));
         section.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
         section.append(Some("About stscp"), Some("app.about"));
@@ -661,6 +688,12 @@ impl CommanderWindow {
             queue,
             settings: settings.clone(),
             sites,
+            transfer_store,
+            last_folders: LastFolders::new(None),
+            known_connection: Cell::new(0),
+            remembered_site: RefCell::new(None),
+            remembered: RefCell::new(None),
+            resume_when_connected: RefCell::new(Vec::new()),
             active: Cell::new(Side::Local),
             hidden,
             disconnect,
@@ -732,6 +765,7 @@ impl CommanderWindow {
                 if let Some(w) = weak.upgrade() {
                     w.update_quick_view();
                     w.update_title();
+                    w.remember_folders();
                     w.show_pending_errors();
                 }
             });
@@ -744,6 +778,7 @@ impl CommanderWindow {
                     w.update_quick_view();
                     w.show_pending_errors();
                     w.ask_host_key();
+                    w.follow_connection();
                 }
             });
         }
@@ -795,6 +830,18 @@ impl CommanderWindow {
 
         {
             let weak = Rc::downgrade(&commander);
+            commander.transfers.set_resume_handler(move |tasks| {
+                if let Some(w) = weak.upgrade() {
+                    w.resume_transfers(tasks);
+                }
+            });
+        }
+        // Transfers an earlier run or a closed tab left unfinished.
+        commander.queue.set_store(commander.transfer_store.clone());
+        commander.queue.restore(commander.transfer_store.claim());
+
+        {
+            let weak = Rc::downgrade(&commander);
             commander.quick_toggle.connect_toggled(move |button| {
                 let Some(w) = weak.upgrade() else { return };
                 w.quick_view.widget.set_visible(button.is_active());
@@ -808,9 +855,10 @@ impl CommanderWindow {
         commander
     }
 
-    /// Ends the tab: its connections, the edited copies (private temporary folders), and the
+    /// Ends the tab: its transfers (kept for the next tab or run), its connections, the edited copies (private temporary folders), and the
     /// reference cycle through the panel callbacks. Used when the tab or the window closes.
     pub fn shutdown(&self) {
+        self.transfer_store.give_back(self.queue.suspend());
         self.remote.model.disconnect_now();
         for session in self.temp_sessions.borrow_mut().drain(..) {
             session.disconnect();
@@ -938,6 +986,34 @@ impl CommanderWindow {
             return;
         }
         self.propose(TransferPlan { route: Route::Local(side), is_move, items, mismatched });
+    }
+
+    fn connect_to(self: &Rc<Self>, profile: SiteProfile, password: Option<String>) {
+        if self.right_is_local.get() {
+            self.show_right(false);
+        }
+        self.set_active(Side::Remote);
+        self.prepare_last_folder(&profile);
+        let model = self.remote.model.clone();
+        glib::spawn_future_local(async move { model.connect(profile, password).await });
+    }
+
+    /// Connects to a site from the command line (see `launch`); asks for a password that is
+    /// not known in this session.
+    pub fn open_site(self: &Rc<Self>, profile: SiteProfile) {
+        if profile.auth_method != AuthMethod::Password {
+            return self.connect_to(profile, None);
+        }
+        if let Some(password) = session_passwords::get(&profile.id) {
+            return self.connect_to(profile, Some(password));
+        }
+        let weak = Rc::downgrade(self);
+        let message = format!("Password for {}. It is kept only in memory until you quit stscp.", profile.subtitle());
+        dialogs::password_input(&self.window, &format!("Connect to {}", profile.name), &message, "Connect", move |password| {
+            if let Some(w) = weak.upgrade() {
+                w.connect_to(profile.clone(), Some(password));
+            }
+        });
     }
 
     /// This tab's connection, for Copy to Another Server in other tabs.
@@ -1113,13 +1189,9 @@ impl CommanderWindow {
             Action::SiteManager => {
                 let weak = Rc::downgrade(self);
                 site_manager::show(&self.window, self.sites.clone(), move |profile, password| {
-                    let Some(w) = weak.upgrade() else { return };
-                    if w.right_is_local.get() {
-                        w.show_right(false);
+                    if let Some(w) = weak.upgrade() {
+                        w.connect_to(profile, password);
                     }
-                    w.set_active(Side::Remote);
-                    let model = w.remote.model.clone();
-                    glib::spawn_future_local(async move { model.connect(profile, password).await });
                 });
             }
             Action::Disconnect => {
@@ -1161,6 +1233,11 @@ impl CommanderWindow {
                 self.settings.update(|p| p.show_function_bar = show);
             }
             Action::ToggleRightPanel => self.toggle_right_panel(),
+            Action::EditPath => match self.panel(self.active.get()) {
+                PanelKind::Local(panel) => panel.edit_path(),
+                PanelKind::Server if self.remote.model.is_connected() => self.remote.edit_path(),
+                PanelKind::Server => {}
+            },
         }
     }
 

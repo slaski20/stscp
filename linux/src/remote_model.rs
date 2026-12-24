@@ -100,6 +100,8 @@ pub struct RemotePanelModel {
     /// A connection that stopped at an unknown host key: the key, the site and the password to
     /// connect with once the user trusts it. The window asks and takes it.
     pub pending_host_key: RefCell<Option<(PendingHostKey, SiteProfile, Option<String>)>>,
+    /// Site id and the remote folder it showed last; opened on connecting when it still exists.
+    pub last_folder: RefCell<Option<(String, String)>>,
     /// Changes made on this site, newest last; Undo reverses the newest.
     pub journal: RefCell<Journal>,
     undoing: Cell<bool>,
@@ -128,6 +130,7 @@ impl RemotePanelModel {
             search: RefCell::new(None),
             home: RefCell::new(None),
             pending_host_key: RefCell::new(None),
+            last_folder: RefCell::new(None),
             journal: RefCell::new(Journal::default()),
             undoing: Cell::new(false),
             session: RefCell::new(session),
@@ -353,7 +356,18 @@ impl RemotePanelModel {
         match result {
             Ok(home) => {
                 let requested = profile.remote_path.trim();
-                let start = remote_path::resolve(if requested.is_empty() { "." } else { requested }, &home);
+                let mut start = remote_path::resolve(if requested.is_empty() { "." } else { requested }, &home);
+                let last = self.last_folder.borrow().clone().filter(|(site, _)| *site == profile.id);
+                if let Some((_, folder)) = last {
+                    let (probe, path) = (session.clone(), folder.clone());
+                    let kinds = blocking(move || probe.item_kinds(&[path])).await;
+                    if self.connection_id.get() != request {
+                        return;
+                    }
+                    if matches!(kinds.as_deref(), Ok([ItemKind::Directory])) {
+                        start = folder;
+                    }
+                }
                 *self.home.borrow_mut() = Some(home);
                 // The log survives reconnecting to the same site, not switching to another one.
                 self.journal.borrow_mut().bind(&profile.id);

@@ -23,6 +23,17 @@ struct CommanderView: View {
     @State private var showOperationLog = false
     @State private var activitySummary: ActivitySummaryRequest?
     @State private var showSiteManager = false
+    /// The panel whose path is a text field (⌘L).
+    @State private var editingPath: PanelSide?
+    /// The connection `followConnection` has seen.
+    @State private var knownConnection: UUID?
+    /// The saved site whose folders are remembered while connected.
+    @State private var rememberedSite: SiteProfile.ID?
+    /// Transfers to resume once their server is connected.
+    @State private var resumeWhenConnected: [TransferTask] = []
+    @State private var resumeQuestion: ResumeQuestion?
+    /// Asked before connecting to resume transfers of a password site.
+    @State private var askingPassword: SiteProfile?
     @State private var overwritePlan: TransferPlan?
     /// The plan whose configuration files are being reviewed with the assistant; asked again after.
     @State private var reviewingPlan: TransferPlan?
@@ -51,9 +62,10 @@ struct CommanderView: View {
     @StateObject private var reloadThrottle = ReloadThrottle()
 
     var body: some View {
-        core
+        followed
             .navigationTitle(windowTitle)
             .background(WindowAccessor { WindowTabs.adopt($0) })
+            .modifier(LaunchSiteConnector(store: siteStore) { connect(to: $0, password: $1) })
             .sheet(item: $fileVersions) { request in
                 FileVersionsView(request: request,
                                  onRestore: { version in
@@ -161,6 +173,34 @@ struct CommanderView: View {
             }
     }
 
+    /// `core` with what happens on connecting: the last folders and unfinished transfers.
+    private var followed: some View {
+        core
+            .onChange(of: remotePanel.connectionState) { _ in followConnection() }
+            .onChange(of: remotePanel.isBusy) { _ in followConnection() }
+            .onChange(of: remotePanel.currentPath) { _ in followConnection() }
+            .onChange(of: localPanel.currentURL) { _ in followConnection() }
+            .sheet(item: $askingPassword) { site in
+                SitePasswordView(profile: site, onConnect: { password in
+                    askingPassword = nil
+                    connect(to: site, password: password)
+                }, onCancel: {
+                    askingPassword = nil
+                    resumeWhenConnected = []
+                })
+            }
+            .alert(resumeQuestion.map { "Connect to \($0.site.name)?" } ?? "",
+                   isPresented: Binding(get: { resumeQuestion != nil }, set: { if !$0 { resumeQuestion = nil } }),
+                   presenting: resumeQuestion) { question in
+                Button("Connect and Resume") { connectAndResume(question.tasks, on: question.site) }
+                Button("Cancel", role: .cancel) {}
+            } message: { question in
+                Text("These transfers belong to \(question.site.name), and this tab is connected to \(question.current). "
+                    + "Connecting closes that connection; its running transfers stop and can be resumed later. "
+                    + "To keep both, open a new tab first.")
+            }
+    }
+
     private var core: some View {
         VStack(spacing: 0) {
             toolbar
@@ -189,7 +229,8 @@ struct CommanderView: View {
                     onDropLocal: rightIsLocal ? { (entries: [LocalDragPayload.Entry]) -> Bool in
                         copyLocalPaths(entries, into: .local, move: false)
                         return true
-                    } : nil
+                    } : nil,
+                    isEditingPath: editingPathBinding(.local)
                 )
 
                 Divider()
@@ -208,7 +249,8 @@ struct CommanderView: View {
                             copyLocalPaths(entries, into: .remote, move: false)
                             return true
                         },
-                        onShowServer: { perform(.toggleRightPanel) }
+                        onShowServer: { perform(.toggleRightPanel) },
+                        isEditingPath: editingPathBinding(.remote)
                     )
                 } else {
                     RemotePanelView(
@@ -220,7 +262,8 @@ struct CommanderView: View {
                         onOpenSiteManager: { showSiteManager = true },
                         onDropUpload: { entries in uploadLocalPaths(entries) },
                         onExplain: { message in explain(title: "Connection failed", message: message, remote: true) },
-                        onShowThisMac: { perform(.toggleRightPanel) }
+                        onShowThisMac: { perform(.toggleRightPanel) },
+                        isEditingPath: editingPathBinding(.remote)
                     )
                 }
             }
@@ -232,9 +275,9 @@ struct CommanderView: View {
             }
 
             if !transferQueue.tasks.isEmpty {
-                TransferQueueView(queue: transferQueue) { message in
-                    explain(title: "Transfer failed", message: message, remote: true)
-                }
+                TransferQueueView(queue: transferQueue,
+                                  onExplain: { explain(title: "Transfer failed", message: $0, remote: true) },
+                                  onResume: { resumeTransfers($0) })
             }
 
             if transferSettings.showFunctionBar {
@@ -257,6 +300,8 @@ struct CommanderView: View {
         })
         // Closing the window must not leave the SSH ControlMaster running in the background.
         .onDisappear {
+            // Unfinished transfers wait for the next tab, or the next run.
+            TransferStore.shared.giveBack(transferQueue.suspend())
             remoteEdits.removeAllCopies()
             OpenConnections.shared.unregister(tabID)
             Task { await remotePanel.disconnect() }
@@ -268,6 +313,8 @@ struct CommanderView: View {
             transferQueue.onOverwrite = { [remotePanel] session, path, version in
                 Task { await remotePanel.recordOverwrite(session: session, path: path, version: version) }
             }
+            transferQueue.keepUnfinished(in: .shared)
+            transferQueue.restore(TransferStore.shared.claim())
             OpenConnections.shared.register(tabID, model: remotePanel)
             remoteEdits.queue = transferQueue
             remoteEdits.currentSession = { [remotePanel] in remotePanel.isConnected ? remotePanel.session : nil }
@@ -376,12 +423,106 @@ struct CommanderView: View {
                 store: siteStore,
                 onConnect: { profile, password in
                     showSiteManager = false
-                    rightIsLocal = false
-                    activeSide = .remote
-                    Task { await remotePanel.connect(to: profile, password: password) }
+                    connect(to: profile, password: password)
                 },
                 onClose: { showSiteManager = false }
             )
+        }
+    }
+
+    private func connect(to profile: SiteProfile, password: String?) {
+        rightIsLocal = false
+        activeSide = .remote
+        let last = remembersFolders(profile) ? LastFolders().folders(for: profile.id) : nil
+        remotePanel.lastFolder = last.map { (site: profile.id, path: $0.remote) }
+        Task { await remotePanel.connect(to: profile, password: password) }
+    }
+
+    // MARK: - Last folders and unfinished transfers
+
+    private func editingPathBinding(_ side: PanelSide) -> Binding<Bool> {
+        Binding(get: { editingPath == side }, set: { editing in
+            if editing {
+                editingPath = side
+                activeSide = side
+            } else if editingPath == side {
+                editingPath = nil
+            }
+        })
+    }
+
+    /// Only for sites in the Site Manager, unless switched off there.
+    private func remembersFolders(_ profile: SiteProfile) -> Bool {
+        profile.reopenFolders && siteStore.sites.contains { $0.id == profile.id }
+    }
+
+    /// Runs on every change of either panel: notices a new connection and remembers the folders.
+    private func followConnection() {
+        guard remotePanel.isConnected, let profile = remotePanel.profile else {
+            rememberedSite = nil
+            return
+        }
+        if knownConnection != remotePanel.connectionToken {
+            knownConnection = remotePanel.connectionToken
+            justConnected(to: profile)
+        }
+        // "." until the first listing; a folder being opened may turn out to be unreadable.
+        guard let rememberedSite, !remotePanel.isBusy, remotePanel.currentPath.hasPrefix("/") else { return }
+        LastFolders().set(.init(local: localPanel.currentURL.path, remote: remotePanel.currentPath), for: rememberedSite)
+    }
+
+    private func justConnected(to profile: SiteProfile) {
+        rememberedSite = nil
+        if remembersFolders(profile) {
+            if let last = LastFolders().folders(for: profile.id), last.local != localPanel.currentURL.path {
+                var isFolder: ObjCBool = false
+                if FileManager.default.fileExists(atPath: last.local, isDirectory: &isFolder), isFolder.boolValue {
+                    localPanel.navigate(to: URL(fileURLWithPath: last.local))
+                }
+            }
+            rememberedSite = profile.id
+        }
+        let waiting = resumeWhenConnected
+        resumeWhenConnected = []
+        resumeHere(waiting, on: profile)
+    }
+
+    /// Runs those of `tasks` that belong to the connected server. Returns whether there were any.
+    @discardableResult
+    private func resumeHere(_ tasks: [TransferTask], on profile: SiteProfile) -> Bool {
+        var any = false
+        for task in tasks where task.canResume {
+            guard let saved = task.saved, saved.site.isSameServer(as: profile) else { continue }
+            any = true
+            let (isUpload, isMove) = (saved.spec.direction == .upload, saved.spec.isMove)
+            transferQueue.resume(task, session: remotePanel.session) {
+                scheduleReload(local: !isUpload || isMove, remote: isUpload || isMove)
+            }
+        }
+        return any
+    }
+
+    /// "Resume" in the transfer list: at once on the connected server, otherwise after connecting.
+    private func resumeTransfers(_ tasks: [TransferTask]) {
+        let connected = remotePanel.isConnected ? remotePanel.profile : nil
+        if let connected, resumeHere(tasks, on: connected) { return }
+        guard let stored = tasks.compactMap(\.saved).first?.site else { return }
+        // The saved site, so that its current settings apply.
+        let site = siteStore.sites.first { $0.isSameServer(as: stored) } ?? stored
+        if let connected {
+            resumeQuestion = ResumeQuestion(site: site, current: connected.name, tasks: tasks)
+        } else {
+            connectAndResume(tasks, on: site)
+        }
+    }
+
+    private func connectAndResume(_ tasks: [TransferTask], on site: SiteProfile) {
+        resumeWhenConnected = tasks
+        let password = SessionPasswords.shared.password(for: site.id)
+        if site.authMethod == .password, password == nil {
+            askingPassword = site
+        } else {
+            connect(to: site, password: password)
         }
     }
 
@@ -443,12 +584,15 @@ struct CommanderView: View {
                 Button("Smart Search… (⌘⇧F)") { perform(.smartSearch) }
                 Button("AI Preview… (⇧F3)") { perform(.aiPreview) }
                 Divider()
-                Button("What Takes Space on the Server?…") { perform(.serverSpace) }
-                Button("Duplicates and Junk…") { perform(.duplicates) }
-                Button("What Happened Then? (Logs)…") { perform(.logWindow) }
-                Divider()
-                Button("Show Next Request Before Sending") { perform(.previewNextAIRequest) }
-                Button("AI Request Log…") { perform(.aiRequestLog) }
+                Menu("Server Tools") {
+                    Button("What Takes Space on the Server?…") { perform(.serverSpace) }
+                    Button("Duplicates and Junk…") { perform(.duplicates) }
+                    Button("What Happened Then? (Logs)…") { perform(.logWindow) }
+                }
+                Menu("Privacy") {
+                    Button("Show Next Request Before Sending") { perform(.previewNextAIRequest) }
+                    Button("AI Request Log…") { perform(.aiRequestLog) }
+                }
             } label: {
                 Text("✦ AI")
             }
@@ -589,6 +733,8 @@ struct CommanderView: View {
             transferSettings.showFunctionBar.toggle()
         case .toggleRightPanel:
             toggleRightPanel()
+        case .editPath:
+            if activeLocal != nil || remotePanel.isConnected { editingPath = activeSide }
         }
     }
 
@@ -747,7 +893,7 @@ struct CommanderView: View {
         for server in servers {
             var tasks: [TransferTask] = []
             for (url, planned) in server.items where planned.sends {
-                tasks.append(transferQueue.enqueueUpload(session: server.session, localURL: url,
+                tasks.append(transferQueue.enqueueUpload(session: server.session, site: server.site, localURL: url,
                                                          remotePath: planned.remotePath, isDirectory: planned.isDirectory,
                                                          compress: compress) { [remotePanel] in
                     Task { await remotePanel.reload() }
@@ -904,6 +1050,7 @@ struct CommanderView: View {
         for transfer in plan.uploads {
             transferQueue.enqueueUpload(
                 session: session,
+                site: remotePanel.profile,
                 localURL: request.localRoot.appendingPathComponent(transfer.path),
                 remotePath: RemotePath.join(remoteRoot, transfer.path),
                 isDirectory: transfer.isDirectory,
@@ -914,6 +1061,7 @@ struct CommanderView: View {
         for transfer in plan.downloads {
             transferQueue.enqueueDownload(
                 session: session,
+                site: remotePanel.profile,
                 remotePath: RemotePath.join(remoteRoot, transfer.path),
                 localURL: request.localRoot.appendingPathComponent(transfer.path),
                 remoteSize: transfer.isDirectory ? nil : transfer.size,
@@ -1363,6 +1511,7 @@ struct CommanderView: View {
             case .upload:
                 transferQueue.enqueueUpload(
                     session: session,
+                    site: remotePanel.profile,
                     localURL: item.localURL,
                     remotePath: item.remotePath,
                     isDirectory: item.isDirectory,
@@ -1375,6 +1524,7 @@ struct CommanderView: View {
             case .download:
                 transferQueue.enqueueDownload(
                     session: session,
+                    site: remotePanel.profile,
                     remotePath: item.remotePath,
                     localURL: item.localURL,
                     remoteSize: item.remoteSize,
@@ -2042,4 +2192,12 @@ private struct FlatBarButtonStyle: ButtonStyle {
                     .fill(Color.accentColor.opacity(configuration.isPressed ? 0.22 : (isHovered ? 0.12 : 0)))
             )
     }
+}
+
+/// Transfers of another server than the connected one: asks before switching to it.
+private struct ResumeQuestion {
+    let site: SiteProfile
+    /// Name of the connected site.
+    let current: String
+    let tasks: [TransferTask]
 }

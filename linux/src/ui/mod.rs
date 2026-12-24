@@ -19,6 +19,7 @@ pub mod settings_window;
 pub mod site_manager;
 pub mod smart_search;
 pub mod palette;
+pub mod path_bar;
 pub mod relay;
 pub mod send_many;
 pub mod tabs;

@@ -3,7 +3,7 @@
 
 [package]
 name = "stscp"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Lightweight two-pane SFTP client for Ubuntu (GTK 4 port of stscp)"

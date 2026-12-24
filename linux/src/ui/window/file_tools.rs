@@ -487,6 +487,8 @@ impl CommanderWindow {
                 w.schedule_reload(false, true);
             }
         });
+        // The next save uploads again, and the edited copy goes away with the tab.
+        task.set_transient();
         let mut state = edit.borrow_mut();
         state.upload = Some((task, hash));
         state.busy = false;

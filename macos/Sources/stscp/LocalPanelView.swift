@@ -21,9 +21,10 @@ struct LocalPanelView: View {
     var onDropLocal: (([LocalDragPayload.Entry]) -> Bool)?
     /// Shows a server in this panel again (right panel in "This Mac" mode only).
     var onShowServer: (() -> Void)?
+    /// The path is a text field (⌘L).
+    @Binding var isEditingPath: Bool
 
     @State private var isDropTargeted = false
-    @State private var pathFieldText = ""
     /// Free bytes on the disk of the current folder, for the status line.
     @State private var freeBytes: Int64?
 
@@ -69,13 +70,6 @@ struct LocalPanelView: View {
         }
     }
 
-    private func navigateToTypedPath() {
-        let trimmed = pathFieldText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let expanded = (trimmed as NSString).expandingTildeInPath
-        model.navigate(to: URL(fileURLWithPath: expanded))
-    }
-
     private func handleDrop(_ pasteboard: NSPasteboard) -> Bool {
         if let onDropLocal,
            let payload = InternalDrag.payload(LocalDragPayload.self, uti: .stscpLocalPayload, from: pasteboard) {
@@ -100,15 +94,10 @@ struct LocalPanelView: View {
                 Text(title)
                     .font(.headline)
 
-                TextField("Path", text: $pathFieldText, onCommit: navigateToTypedPath)
-                    .textFieldStyle(.plain)
-                    .font(.system(.callout, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .onAppear { pathFieldText = model.currentURL.path }
-                    .onChange(of: model.currentURL) { newValue in pathFieldText = newValue.path }
-
-                Spacer()
+                PathBarView(path: model.currentURL.path, isEditing: $isEditingPath) { path in
+                    onActivate()
+                    model.navigate(to: URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
+                }
 
                 Button {
                     model.reload()

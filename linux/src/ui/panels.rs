@@ -18,6 +18,7 @@ use crate::remote_model::{ConnectionState, RemoteFileItem, RemotePanelModel};
 use crate::sorting::SortKey;
 use crate::file_kind::FileKind;
 use crate::panel_status;
+use crate::ui::path_bar::PathBar;
 use crate::ui::file_list::{Column, DragToken, FileList, Row};
 
 impl Row for LocalFileItem {
@@ -72,15 +73,6 @@ fn panel_header() -> gtk::Box {
     let header = gtk::Box::new(gtk::Orientation::Vertical, 8);
     header.add_css_class("stscp-panel-header");
     header
-}
-
-fn path_entry() -> gtk::Entry {
-    let entry = gtk::Entry::new();
-    entry.set_hexpand(true);
-    entry.set_placeholder_text(Some("Path"));
-    entry.add_css_class("flat");
-    entry.add_css_class("stscp-path");
-    entry
 }
 
 fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
@@ -178,7 +170,7 @@ pub struct LocalPanel {
     pub model: Rc<LocalPanelModel>,
     pub list: Rc<FileList<LocalFileItem>>,
     icon: gtk::Image,
-    path: gtk::Entry,
+    path: Rc<PathBar>,
     search: gtk::SearchEntry,
     shown_path: RefCell<PathBuf>,
     status: gtk::Label,
@@ -206,9 +198,21 @@ impl LocalPanel {
         let widget = panel_box();
         let header = panel_header();
         let (top, icon) = header_row("computer-symbolic", title);
-        let path = path_entry();
+        let path = {
+            let model = model.clone();
+            PathBar::new(move |text| {
+                let expanded = if text == "~" {
+                    glib::home_dir()
+                } else if let Some(rest) = text.strip_prefix("~/") {
+                    glib::home_dir().join(rest)
+                } else {
+                    PathBuf::from(text)
+                };
+                model.navigate(&expanded);
+            })
+        };
         let refresh = icon_button("view-refresh-symbolic", "Refresh");
-        top.append(&path);
+        top.append(&path.widget);
         top.append(&refresh);
         if server_button {
             let server = icon_button("network-server-symbolic", "Show a server in this panel again (Ctrl+Shift+L)");
@@ -298,6 +302,7 @@ impl LocalPanel {
             on_drop_local: RefCell::new(None),
         });
         *panel.this.borrow_mut() = Rc::downgrade(&panel);
+        panel.path.set_after_edit(&panel.list.view);
         let hooks = Rc::new(hooks);
         let activate: Rc<dyn Fn()> = {
             let hooks = hooks.clone();
@@ -309,23 +314,6 @@ impl LocalPanel {
             let model = panel.model.clone();
             refresh.connect_clicked(move |_| {
                 model.reload();
-            });
-        }
-        {
-            let model = panel.model.clone();
-            panel.path.connect_activate(move |entry| {
-                let text = entry.text().trim().to_string();
-                if text.is_empty() {
-                    return;
-                }
-                let expanded = if text == "~" {
-                    glib::home_dir()
-                } else if let Some(rest) = text.strip_prefix("~/") {
-                    glib::home_dir().join(rest)
-                } else {
-                    PathBuf::from(text)
-                };
-                model.navigate(&expanded);
             });
         }
         {
@@ -449,7 +437,7 @@ impl LocalPanel {
     pub fn refresh(&self) {
         let current = self.model.current();
         if *self.shown_path.borrow() != current {
-            self.path.set_text(&current.to_string_lossy());
+            self.path.set_path(&current.to_string_lossy());
             *self.shown_path.borrow_mut() = current.clone();
             self.free.set(None);
             self.load_free_space(current);
@@ -496,6 +484,11 @@ impl LocalPanel {
         self.list.view.grab_focus();
     }
 
+    /// Ctrl+L: type a path instead of clicking.
+    pub fn edit_path(&self) {
+        self.path.edit();
+    }
+
     /// The other panel is local too ("This Computer" on the right): Copy and Move go to it, and
     /// rows dragged from it are copied here through `on_drop`.
     pub fn set_other_local(&self, on_drop: Option<LocalDropFn>) {
@@ -540,7 +533,7 @@ pub struct RemotePanel {
     pub model: Rc<RemotePanelModel>,
     pub list: Rc<FileList<RemoteFileItem>>,
     icon: gtk::Image,
-    path: gtk::Entry,
+    path: Rc<PathBar>,
     subtitle: gtk::Label,
     spinner: gtk::Spinner,
     refresh: gtk::Button,
@@ -577,14 +570,23 @@ impl RemotePanel {
         let widget = panel_box();
         let header = panel_header();
         let (top, icon) = header_row("network-offline-symbolic", "Remote");
-        let path = path_entry();
+        let path = {
+            let model = model.clone();
+            PathBar::new(move |text| {
+                if !model.is_connected() {
+                    return;
+                }
+                let (model, text) = (model.clone(), text.to_string());
+                glib::spawn_future_local(async move { model.navigate(&text).await });
+            })
+        };
         let subtitle = gtk::Label::new(None);
         subtitle.add_css_class("dim-label");
         subtitle.set_hexpand(true);
         subtitle.set_xalign(0.0);
         let spinner = gtk::Spinner::new();
         let refresh = icon_button("view-refresh-symbolic", "Refresh");
-        top.append(&path);
+        top.append(&path.widget);
         top.append(&subtitle);
         top.append(&spinner);
         top.append(&refresh);
@@ -762,6 +764,7 @@ impl RemotePanel {
             results_label,
         });
         *panel.this.borrow_mut() = Rc::downgrade(&panel);
+        panel.path.set_after_edit(&panel.list.view);
         let hooks = Rc::new(hooks);
         let activate: Rc<dyn Fn()> = {
             let hooks = hooks.clone();
@@ -787,17 +790,6 @@ impl RemotePanel {
                 glib::spawn_future_local(async move {
                     model.refresh().await;
                 });
-            });
-        }
-        {
-            let model = panel.model.clone();
-            panel.path.connect_activate(move |entry| {
-                let text = entry.text().trim().to_string();
-                if text.is_empty() || !model.is_connected() {
-                    return;
-                }
-                let model = model.clone();
-                glib::spawn_future_local(async move { model.navigate(&text).await });
             });
         }
         {
@@ -934,7 +926,7 @@ impl RemotePanel {
         } else {
             self.icon.remove_css_class("success");
         }
-        self.path.set_visible(connected);
+        self.path.widget.set_visible(connected);
         self.search.set_visible(connected);
         self.refresh.set_visible(connected);
         self.subtitle.set_visible(!connected);
@@ -979,7 +971,7 @@ impl RemotePanel {
 
         let current = self.model.current_path();
         if *self.shown_path.borrow() != current {
-            self.path.set_text(&current);
+            self.path.set_path(&current);
             *self.shown_path.borrow_mut() = current;
         }
         let query = self.model.query.borrow().clone();
@@ -1050,6 +1042,11 @@ impl RemotePanel {
 
     pub fn focus_list(&self) {
         self.list.view.grab_focus();
+    }
+
+    /// Ctrl+L: type a path instead of clicking.
+    pub fn edit_path(&self) {
+        self.path.edit();
     }
 
     /// Called with the message when "Explain" is pressed on a failed connection.

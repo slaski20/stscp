@@ -203,6 +203,7 @@ pub fn show_shortcuts(parent: &gtk::ApplicationWindow) {
         ("Ctrl+R", "Refresh"),
         ("Ctrl+H", "Show hidden files"),
         ("Ctrl+1 / Ctrl+2", "Focus local / remote panel"),
+        ("Ctrl+L", "Type a path in the active panel"),
         ("Backspace", "Go to parent folder"),
         ("Ctrl+Shift+S", "Site Manager"),
         ("Ctrl+Shift+D", "Disconnect"),

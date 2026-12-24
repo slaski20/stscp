@@ -262,6 +262,8 @@ struct ModelRegressionTests {
         let shown = visibleTransfers(tasks, limit: 4).map(\.state)
         #expect(shown == [.queued, .queued, .running(progress: nil), .failed("x")])
         #expect(transferSummary(total: 5000, done: 120, failed: 3, cancelled: 0) == "Transfers · 120 of 5000 done · 3 failed")
+        #expect(transferSummary(total: 3, done: 0, failed: 0, cancelled: 0, interrupted: 3)
+            == "Transfers · 0 of 3 done · 3 not finished")
     }
 
     @Test func queuedTransfersNeverSwitchServers() async {

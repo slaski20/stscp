@@ -1097,3 +1097,89 @@ fn live_server_round_trip() {
     assert!(!Path::new(&control).exists(), "control master should exit");
     fs::remove_dir_all(local).unwrap();
 }
+
+/// A "server" that runs the real commands on this computer: ssh commands go to `/bin/sh`, scp
+/// becomes `cp`. Every executable started is noted in `log`.
+pub fn copying_server(log: Arc<Mutex<Vec<String>>>) -> Arc<SshSession> {
+    fn translate(executable: &str, arguments: &[String]) -> (String, Vec<String>) {
+        let host = "tester@first.example";
+        if executable == ssh_path() {
+            if arguments.iter().any(|a| a == "-M") || arguments.iter().any(|a| a == "-O") {
+                return ("/bin/true".into(), Vec::new());
+            }
+            let command = arguments.iter().position(|a| a == host).unwrap() + 1;
+            return ("/bin/sh".into(), vec!["-c".into(), arguments[command..].join(" ")]);
+        }
+        if executable == scp_path() {
+            let paths = arguments[arguments.len() - 2..].iter();
+            let prefix = format!("{host}:");
+            let mut cp = strings(&["-p", "--"]);
+            cp.extend(paths.map(|p| p.strip_prefix(&prefix).unwrap_or(p).to_string()));
+            return ("/bin/cp".into(), cp);
+        }
+        (executable.into(), arguments.to_vec())
+    }
+    let pipe_log = log.clone();
+    let session = Arc::new(SshSession {
+        run: Arc::new(move |executable, arguments, env| {
+            log.lock().unwrap().push(executable.to_string());
+            let (executable, arguments) = translate(executable, arguments);
+            process::run(&executable, &arguments, env)
+        }),
+        run_pipeline: Arc::new(move |producer, producer_env, consumer, consumer_env| {
+            pipe_log.lock().unwrap().push("pipeline".into());
+            let stage = |s: &PipelineStage| {
+                let (executable, arguments) = translate(&s.executable, &s.arguments);
+                PipelineStage { executable, arguments }
+            };
+            process::run_pipeline_envs(&stage(producer), producer_env, &stage(consumer), consumer_env)
+        }),
+        scp_pipelining: true,
+        verify_host_keys: false,
+        state: Mutex::new(State::default()),
+    });
+    session.connect(&profile(), None).unwrap();
+    session
+}
+
+#[test]
+fn resume_appends_only_to_the_beginning_of_the_same_file() {
+    let dir = std::env::temp_dir().join(format!("stscp resume'{}", new_id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let content: Vec<u8> = (0..300_000u32).flat_map(|i| i.to_le_bytes()).collect();
+    let source = path("-source file.bin");
+    fs::write(&source, &content).unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    fs::File::options().append(true).open(&source).unwrap().set_modified(time).unwrap();
+    let session = copying_server(Arc::default());
+    let part = path("part.bin");
+    type Resume = fn(&SshSession, &str, &str) -> Result<Option<u64>>;
+    let ways: [Resume; 2] = [|s, from, to| s.resume_upload(from, to), |s, from, to| s.resume_download(from, to)];
+    for resume in ways {
+        let _ = fs::remove_file(&part);
+        assert_eq!(resume(&session, &source, &part).unwrap(), None, "nothing there yet");
+        for size in [1, 70_001, content.len()] {
+            fs::write(&part, &content[..size]).unwrap();
+            assert_eq!(resume(&session, &source, &part).unwrap(), Some(size as u64));
+            assert!(fs::read(&part).unwrap() == content, "completed from {size}");
+            let metadata = fs::metadata(&part).unwrap();
+            assert_eq!(metadata.modified().unwrap(), time);
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+        }
+        // Another file, a changed beginning, a longer file and an empty one: left alone.
+        let mut changed = content[..5000].to_vec();
+        changed[10] ^= 1;
+        for other in [b"other".to_vec(), changed, [&content[..], b"more"].concat(), Vec::new()] {
+            fs::write(&part, &other).unwrap();
+            assert_eq!(resume(&session, &source, &part).unwrap(), None);
+            assert!(fs::read(&part).unwrap() == other);
+        }
+        fs::remove_file(&part).unwrap();
+        fs::create_dir(&part).unwrap();
+        assert!(resume(&session, &source, &part).is_err());
+        fs::remove_dir(&part).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

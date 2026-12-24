@@ -5,17 +5,20 @@
 //! they are typed; the password is kept outside the profile, so it can never reach `sites.json`.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gtk::glib;
 use gtk::prelude::*;
 
-use crate::site::{session_passwords, AiPolicy, AuthMethod, SiteProfile, SiteStore};
+use crate::last_folders::LastFolders;
+use crate::site::{grouped, session_passwords, AiPolicy, AuthMethod, SiteProfile, SiteStore};
 use crate::ssh_config;
 use crate::ui::dialogs;
 
 struct Fields {
     name: gtk::Entry,
+    folder: gtk::Entry,
     host: gtk::Entry,
     port: gtk::SpinButton,
     username: gtk::Entry,
@@ -27,14 +30,29 @@ struct Fields {
     password_box: gtk::Box,
     password: gtk::PasswordEntry,
     remote_path: gtk::Entry,
+    reopen_folders: gtk::CheckButton,
     strict_host_key: gtk::CheckButton,
     ai_policy: gtk::DropDown,
 }
 
+thread_local! {
+    /// Folders closed in the list, until stscp quits.
+    static COLLAPSED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+fn is_collapsed(folder: &str) -> bool {
+    COLLAPSED.with(|c| c.borrow().contains(folder))
+}
+
+/// Folder rows of the list are named `folder:<name>`, site rows by the site's id.
+const FOLDER_ROW: &str = "folder:";
+
 struct SiteManager {
     window: gtk::Window,
     store: Rc<RefCell<SiteStore>>,
+    search: gtk::SearchEntry,
     sidebar: gtk::ListBox,
+    sidebar_scroll: gtk::ScrolledWindow,
     remove: gtk::Button,
     connect: gtk::Button,
     fields: Fields,
@@ -83,8 +101,8 @@ pub fn show(
         .modal(true)
         .transient_for(parent)
         .destroy_with_parent(true)
-        .default_width(680)
-        .default_height(480)
+        .default_width(740)
+        .default_height(560)
         .build();
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -92,8 +110,21 @@ pub fn show(
     body.set_vexpand(true);
 
     let side = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    side.set_size_request(210, -1);
+    side.set_size_request(240, -1);
+    let search = gtk::SearchEntry::new();
+    search.set_placeholder_text(Some("Search sites"));
+    search.set_tooltip_text(Some("Name, folder, user, host or jump host. Enter connects, ↑ and ↓ move through the list."));
+    search.set_margin_top(6);
+    search.set_margin_bottom(6);
+    search.set_margin_start(6);
+    search.set_margin_end(6);
+    side.append(&search);
     let sidebar = gtk::ListBox::new();
+    let no_matches = gtk::Label::new(Some("No sites found"));
+    no_matches.add_css_class("dim-label");
+    no_matches.set_margin_top(12);
+    no_matches.set_valign(gtk::Align::Start);
+    sidebar.set_placeholder(Some(&no_matches));
     sidebar.add_css_class("navigation-sidebar");
     let sidebar_scroll = gtk::ScrolledWindow::builder().child(&sidebar).vexpand(true).build();
     side.append(&sidebar_scroll);
@@ -132,13 +163,24 @@ pub fn show(
     port.set_numeric(true);
     let username = gtk::Entry::new();
     labeled(&site_grid, 0, "Name", &name);
-    labeled(&site_grid, 1, "Host", &host);
-    labeled(&site_grid, 2, "Port", &port);
+    let folder = gtk::Entry::new();
+    folder.set_placeholder_text(Some("Optional: group sites, e.g. Work"));
+    folder.set_hexpand(true);
+    let folders = gtk::MenuButton::new();
+    folders.set_icon_name("folder-symbolic");
+    folders.set_tooltip_text(Some("Choose one of your folders"));
+    let folder_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    folder_row.add_css_class("linked");
+    folder_row.append(&folder);
+    folder_row.append(&folders);
+    labeled(&site_grid, 1, "Folder", &folder_row);
+    labeled(&site_grid, 2, "Host", &host);
+    labeled(&site_grid, 3, "Port", &port);
     let jump = gtk::Entry::new();
     jump.set_placeholder_text(Some("Optional: user@bastion.example.com:22"));
     jump.set_tooltip_text(Some("ProxyJump: connect through this server first. Several jump hosts are separated by commas."));
-    labeled(&site_grid, 3, "Username", &username);
-    labeled(&site_grid, 4, "Jump host", &jump);
+    labeled(&site_grid, 4, "Username", &username);
+    labeled(&site_grid, 5, "Jump host", &jump);
     form.append(&site_grid);
 
     form.append(&section_title("Authentication"));
@@ -173,10 +215,16 @@ pub fn show(
     password_box.append(&caption("Kept in memory only until stscp quits. It is never saved to disk or a keyring."));
     form.append(&password_box);
 
-    form.append(&section_title("Remote Path"));
+    form.append(&section_title("Folders to Open"));
     let remote_path = gtk::Entry::new();
     remote_path.set_placeholder_text(Some("Initial directory (. for home)"));
     form.append(&remote_path);
+    let reopen_folders = gtk::CheckButton::with_label("Reopen the folders used last time");
+    form.append(&reopen_folders);
+    form.append(&caption(
+        "Connecting shows both panels where you left them on this site. The initial directory is used the first time, \
+         and when the last folder is gone.",
+    ));
 
     form.append(&section_title("Security"));
     let strict_host_key = gtk::CheckButton::with_label("Strict host key checking");
@@ -235,11 +283,14 @@ pub fn show(
     let manager = Rc::new(SiteManager {
         window: window.clone(),
         store,
+        search: search.clone(),
         sidebar,
+        sidebar_scroll,
         remove,
         connect: connect.clone(),
         fields: Fields {
             name,
+            folder,
             host,
             port,
             username,
@@ -251,6 +302,7 @@ pub fn show(
             password_box,
             password,
             remote_path,
+            reopen_folders,
             strict_host_key,
             ai_policy,
         },
@@ -259,7 +311,7 @@ pub fn show(
         loading: Cell::new(false),
     });
 
-    let first = manager.store.borrow().sites.first().cloned();
+    let first = manager.first_site("");
     match first {
         Some(site) => manager.load(site),
         None => {
@@ -268,7 +320,77 @@ pub fn show(
             manager.load(blank);
         }
     }
+    {
+        let weak = Rc::downgrade(&manager);
+        manager.sidebar.set_filter_func(move |row| {
+            weak.upgrade().map_or(true, |manager| manager.row_matches(row))
+        });
+    }
     manager.rebuild_sidebar();
+    {
+        let weak = Rc::downgrade(&manager);
+        manager.sidebar.connect_row_activated(move |_, row| {
+            let (Some(manager), Some(folder)) = (weak.upgrade(), folder_of(row)) else { return };
+            COLLAPSED.with(|c| {
+                let mut collapsed = c.borrow_mut();
+                if !collapsed.remove(&folder) {
+                    collapsed.insert(folder);
+                }
+            });
+            // After the click: the list, with the clicked row, is built again.
+            glib::idle_add_local_once(move || manager.rebuild_sidebar());
+        });
+        let weak = Rc::downgrade(&manager);
+        folders.set_create_popup_func(move |button| {
+            if let Some(manager) = weak.upgrade() {
+                button.set_popover(Some(&manager.folder_popover()));
+            }
+        });
+    }
+    {
+        let weak = Rc::downgrade(&manager);
+        // "changed", not the delayed "search-changed": Enter must never connect to the site that
+        // was selected before the last typed letters.
+        search.connect_changed(move |_| {
+            if let Some(manager) = weak.upgrade() {
+                manager.sidebar.invalidate_filter();
+                manager.select_match();
+            }
+        });
+        let weak = Rc::downgrade(&manager);
+        search.connect_activate(move |_| {
+            let Some(manager) = weak.upgrade() else { return };
+            if manager.can_connect() {
+                manager.connect.emit_clicked();
+            } else if manager.has_selection() && manager.fields.password_box.is_visible() {
+                manager.fields.password.grab_focus();
+            }
+        });
+        let window = window.clone();
+        search.connect_stop_search(move |entry| {
+            if entry.text().is_empty() {
+                window.close();
+            } else {
+                entry.set_text("");
+            }
+        });
+        // Up and Down move through the list while typing.
+        let weak = Rc::downgrade(&manager);
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            let step = match key {
+                gtk::gdk::Key::Down => 1,
+                gtk::gdk::Key::Up => -1,
+                _ => return glib::Propagation::Proceed,
+            };
+            if let Some(manager) = weak.upgrade() {
+                manager.move_selection(step);
+            }
+            glib::Propagation::Stop
+        });
+        search.add_controller(keys);
+    }
 
     {
         let window = window.clone();
@@ -296,6 +418,10 @@ pub fn show(
             }
             let Some(row) = row else { return };
             let id = row.widget_name().to_string();
+            // Already in the form: filling it again would move the cursor and drop a typed password.
+            if id == manager.draft.borrow().id {
+                return;
+            }
             let site = manager.store.borrow().sites.iter().find(|s| s.id == id).cloned();
             if let Some(site) = site {
                 manager.load(site);
@@ -306,9 +432,12 @@ pub fn show(
     {
         let manager = manager.clone();
         add.connect_clicked(move |_| {
-            let site = SiteProfile::default();
+            // Next to the selected site.
+            let folder = if manager.has_selection() { manager.draft.borrow().folder.clone() } else { String::new() };
+            let site = SiteProfile { folder, ..Default::default() };
             manager.store.borrow_mut().upsert(&site);
             *manager.placeholder.borrow_mut() = None;
+            manager.search.set_text("");
             manager.load(site);
             manager.rebuild_sidebar();
             manager.fields.name.grab_focus();
@@ -323,8 +452,12 @@ pub fn show(
             }
             manager.store.borrow_mut().delete(&id);
             session_passwords::remove(&id);
-            let first = manager.store.borrow().sites.first().cloned();
-            match first {
+            LastFolders::new(None).remove(&id);
+            let next = manager.first_site(&manager.search.text()).or_else(|| {
+                manager.search.set_text("");
+                manager.first_site("")
+            });
+            match next {
                 Some(site) => manager.load(site),
                 None => {
                     // Without this the autosave would immediately recreate a "New Site".
@@ -355,6 +488,12 @@ pub fn show(
 
     {
         let weak = Rc::downgrade(&manager);
+        manager.fields.reopen_folders.connect_toggled(move |_| {
+            if let Some(manager) = weak.upgrade() {
+                manager.edited();
+            }
+        });
+        let weak = Rc::downgrade(&manager);
         manager.fields.strict_host_key.connect_toggled(move |_| {
             if let Some(manager) = weak.upgrade() {
                 manager.edited();
@@ -369,6 +508,7 @@ pub fn show(
     }
     for entry in [
         &manager.fields.name,
+        &manager.fields.folder,
         &manager.fields.host,
         &manager.fields.username,
         &manager.fields.jump,
@@ -412,6 +552,14 @@ pub fn show(
     }
     manager.update_buttons();
     window.present();
+    if !manager.store.borrow().sites.is_empty() {
+        search.grab_focus();
+    }
+}
+
+/// The folder a list row stands for; `None` for a site.
+fn folder_of(row: &gtk::ListBoxRow) -> Option<String> {
+    row.widget_name().strip_prefix(FOLDER_ROW).map(str::to_string)
 }
 
 impl SiteManager {
@@ -503,6 +651,7 @@ impl SiteManager {
                     manager.store.borrow_mut().upsert(profile);
                 }
                 *manager.placeholder.borrow_mut() = None;
+                manager.search.set_text("");
                 manager.load(chosen[0].clone());
                 manager.rebuild_sidebar();
             });
@@ -514,6 +663,7 @@ impl SiteManager {
         self.loading.set(true);
         let f = &self.fields;
         f.name.set_text(&site.name);
+        f.folder.set_text(site.folder());
         f.host.set_text(&site.host);
         f.port.set_value(site.port.clamp(1, 65535) as f64);
         f.username.set_text(&site.username);
@@ -522,6 +672,7 @@ impl SiteManager {
         f.password_method.set_active(site.auth_method == AuthMethod::Password);
         f.identity.set_text(&site.identity_file);
         f.remote_path.set_text(&site.remote_path);
+        f.reopen_folders.set_active(site.reopen_folders);
         f.strict_host_key.set_active(site.strict_host_key);
         f.ai_policy.set_selected(AiPolicy::ALL.iter().position(|p| *p == site.ai_policy).unwrap_or(0) as u32);
         f.password.set_text(&session_passwords::get(&site.id).unwrap_or_default());
@@ -530,13 +681,16 @@ impl SiteManager {
         self.update_buttons();
     }
 
-    fn edited(&self) {
+    fn edited(self: &Rc<Self>) {
         if self.loading.get() {
             return;
         }
         let f = &self.fields;
+        let folder_before = self.draft.borrow().folder().to_string();
         let updated = {
             let mut draft = self.draft.borrow_mut();
+            draft.folder = f.folder.text().trim().to_string();
+            draft.reopen_folders = f.reopen_folders.is_active();
             draft.name = f.name.text().to_string();
             draft.host = f.host.text().trim().to_string();
             draft.port = f.port.value_as_int() as i64;
@@ -556,15 +710,95 @@ impl SiteManager {
         *self.placeholder.borrow_mut() = None;
         let is_new = !self.store.borrow().sites.iter().any(|s| s.id == updated.id);
         self.store.borrow_mut().upsert(&updated);
-        if is_new {
+        if is_new || folder_before != updated.folder {
             self.rebuild_sidebar();
+            self.scroll_to_selection();
         } else {
             self.update_sidebar_row(&updated);
+            if !self.has_selection() {
+                // The edited site was hidden by a search without matches: show it again.
+                self.search.set_text("");
+            }
         }
         self.update_buttons();
     }
 
+    /// False when the search matches nothing: the form then shows a site that is not in the list,
+    /// so Connect and Remove stay off. Without saved sites the form is the blank one.
+    fn has_selection(&self) -> bool {
+        self.store.borrow().sites.is_empty() || self.sidebar.selected_row().is_some()
+    }
+
+    /// The first site of the list that matches, one in an open folder if possible.
+    fn first_site(&self, query: &str) -> Option<SiteProfile> {
+        let sites: Vec<SiteProfile> =
+            grouped(&self.store.borrow().sites).into_iter().flat_map(|(_, sites)| sites).filter(|s| s.matches(query)).collect();
+        sites.iter().find(|s| !is_collapsed(s.folder())).or(sites.first()).cloned()
+    }
+
+    /// A closed folder hides its sites, except while searching.
+    fn row_matches(&self, row: &gtk::ListBoxRow) -> bool {
+        let query = self.search.text();
+        let store = self.store.borrow();
+        if let Some(folder) = folder_of(row) {
+            return store.sites.iter().any(|s| s.folder() == folder && s.matches(&query));
+        }
+        let id = row.widget_name();
+        let site = store.sites.iter().find(|s| s.id == id.as_str());
+        site.map_or(true, |s| s.matches(&query) && (!query.trim().is_empty() || !is_collapsed(s.folder())))
+    }
+
+    fn matching_rows(&self) -> Vec<gtk::ListBoxRow> {
+        let mut rows = Vec::new();
+        while let Some(row) = self.sidebar.row_at_index(rows.len() as i32) {
+            rows.push(row);
+        }
+        rows.retain(|row| folder_of(row).is_none() && self.row_matches(row));
+        rows
+    }
+
+    /// After a change of the search: keeps the site in the form when it matches, otherwise takes
+    /// the first match, or none.
+    fn select_match(&self) {
+        let rows = self.matching_rows();
+        let id = self.draft.borrow().id.clone();
+        let row = rows.iter().find(|r| r.widget_name() == id.as_str()).or(rows.first());
+        self.sidebar.select_row(row);
+        self.update_buttons();
+        self.scroll_to_selection();
+    }
+
+    fn move_selection(&self, step: i32) {
+        let rows = self.matching_rows();
+        let selected = self.sidebar.selected_row();
+        if rows.is_empty() {
+            return;
+        }
+        // The selected site may be hidden in a closed folder.
+        let next = match rows.iter().position(|r| Some(r) == selected.as_ref()) {
+            Some(current) => (current as i32 + step).clamp(0, rows.len() as i32 - 1) as usize,
+            None => 0,
+        };
+        self.sidebar.select_row(Some(&rows[next]));
+        self.scroll_to_selection();
+    }
+
+    /// Scrolls without moving the keyboard focus out of the search field.
+    fn scroll_to_selection(&self) {
+        let (sidebar, scroll) = (self.sidebar.clone(), self.sidebar_scroll.clone());
+        // After the layout, which follows the changed filter.
+        glib::idle_add_local_once(move || {
+            let Some(row) = sidebar.selected_row() else { return };
+            if let Some((_, top)) = row.translate_coordinates(&sidebar, 0.0, 0.0) {
+                scroll.vadjustment().clamp_page(top, top + row.height() as f64);
+            }
+        });
+    }
+
     fn can_connect(&self) -> bool {
+        if !self.has_selection() {
+            return false;
+        }
         let draft = self.draft.borrow();
         draft.is_valid() && (draft.auth_method == AuthMethod::Key || !self.fields.password.text().is_empty())
     }
@@ -575,7 +809,88 @@ impl SiteManager {
         self.fields.password_box.set_visible(password_auth);
         self.connect.set_sensitive(self.can_connect());
         let id = self.draft.borrow().id.clone();
-        self.remove.set_sensitive(self.store.borrow().sites.iter().any(|s| s.id == id));
+        self.remove.set_sensitive(self.has_selection() && self.store.borrow().sites.iter().any(|s| s.id == id));
+    }
+
+    /// The folders in use, to put the site into one of them.
+    fn folder_popover(self: &Rc<Self>) -> gtk::Popover {
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let popover = gtk::Popover::new();
+        let folders: Vec<String> =
+            grouped(&self.store.borrow().sites).into_iter().map(|(f, _)| f).filter(|f| !f.is_empty()).collect();
+        if folders.is_empty() {
+            list.append(&caption("No folders yet. Type a name to make one."));
+        }
+        let none = (!folders.is_empty()).then_some(("No folder", ""));
+        for (label, folder) in folders.iter().map(|f| (f.as_str(), f.as_str())).chain(none) {
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            content.append(&gtk::Image::from_icon_name(if folder.is_empty() { "edit-clear-symbolic" } else { "folder-symbolic" }));
+            content.append(&gtk::Label::new(Some(label)));
+            let button = gtk::Button::new();
+            button.set_child(Some(&content));
+            button.add_css_class("flat");
+            let (weak, popover, folder) = (Rc::downgrade(self), popover.downgrade(), folder.to_string());
+            button.connect_clicked(move |_| {
+                if let Some(popover) = popover.upgrade() {
+                    popover.popdown();
+                }
+                if let Some(manager) = weak.upgrade() {
+                    manager.fields.folder.set_text(&folder);
+                }
+            });
+            list.append(&button);
+        }
+        popover.set_child(Some(&list));
+        popover
+    }
+
+    fn rename_folder(self: &Rc<Self>, folder: &str) {
+        let (weak, from) = (Rc::downgrade(self), folder.to_string());
+        let message = "Leave the name empty to take the sites out of the folder.";
+        dialogs::text_input(&self.window, "Rename Folder", message, folder, "Rename", move |to| {
+            let Some(manager) = weak.upgrade() else { return };
+            manager.store.borrow_mut().rename_folder(&from, &to);
+            let id = manager.draft.borrow().id.clone();
+            let folder = manager.store.borrow().sites.iter().find(|s| s.id == id).map(|s| s.folder.clone());
+            if let Some(folder) = folder {
+                manager.draft.borrow_mut().folder = folder.clone();
+                manager.loading.set(true);
+                manager.fields.folder.set_text(&folder);
+                manager.loading.set(false);
+            }
+            manager.rebuild_sidebar();
+        });
+    }
+
+    fn folder_row(self: &Rc<Self>, folder: &str, count: usize) -> gtk::ListBoxRow {
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        content.add_css_class("stscp-site-folder");
+        let arrow = if is_collapsed(folder) { "pan-end-symbolic" } else { "pan-down-symbolic" };
+        content.append(&gtk::Image::from_icon_name(arrow));
+        content.append(&gtk::Image::from_icon_name("folder-symbolic"));
+        let name = gtk::Label::new(Some(folder));
+        name.set_xalign(0.0);
+        name.set_hexpand(true);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        content.append(&name);
+        let number = gtk::Label::new(Some(&count.to_string()));
+        number.add_css_class("dim-label");
+        content.append(&number);
+        let rename = gtk::Button::from_icon_name("document-edit-symbolic");
+        rename.add_css_class("flat");
+        rename.set_tooltip_text(Some("Rename folder"));
+        let (weak, name) = (Rc::downgrade(self), folder.to_string());
+        rename.connect_clicked(move |_| {
+            if let Some(manager) = weak.upgrade() {
+                manager.rename_folder(&name);
+            }
+        });
+        content.append(&rename);
+        let row = gtk::ListBoxRow::new();
+        row.set_child(Some(&content));
+        row.set_selectable(false);
+        row.set_widget_name(&format!("{FOLDER_ROW}{folder}"));
+        row
     }
 
     fn row_for(site: &SiteProfile) -> gtk::ListBoxRow {
@@ -592,23 +907,37 @@ impl SiteManager {
         subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
         content.append(&title);
         content.append(&subtitle);
+        let icon = gtk::Image::from_icon_name("network-server-symbolic");
+        icon.add_css_class("dim-label");
+        let outer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        if !site.folder().is_empty() {
+            outer.set_margin_start(20);
+        }
+        outer.append(&icon);
+        outer.append(&content);
         let row = gtk::ListBoxRow::new();
-        row.set_child(Some(&content));
+        row.set_child(Some(&outer));
         row.set_widget_name(&site.id);
         row
     }
 
-    fn rebuild_sidebar(&self) {
+    fn rebuild_sidebar(self: &Rc<Self>) {
         self.loading.set(true);
         while let Some(child) = self.sidebar.first_child() {
             self.sidebar.remove(&child);
         }
         let current = self.draft.borrow().id.clone();
-        for site in self.store.borrow().sites.iter() {
-            let row = Self::row_for(site);
-            self.sidebar.append(&row);
-            if site.id == current {
-                self.sidebar.select_row(Some(&row));
+        let groups = grouped(&self.store.borrow().sites);
+        for (folder, sites) in groups {
+            if !folder.is_empty() {
+                self.sidebar.append(&self.folder_row(&folder, sites.len()));
+            }
+            for site in sites {
+                let row = Self::row_for(&site);
+                self.sidebar.append(&row);
+                if site.id == current {
+                    self.sidebar.select_row(Some(&row));
+                }
             }
         }
         self.loading.set(false);
@@ -619,7 +948,7 @@ impl SiteManager {
         let mut child = self.sidebar.first_child();
         while let Some(widget) = child {
             if widget.widget_name() == site.id.as_str() {
-                if let Some(content) = widget.downcast_ref::<gtk::ListBoxRow>().and_then(|r| r.child()) {
+                if let Some(content) = widget.downcast_ref::<gtk::ListBoxRow>().and_then(|r| r.child()?.last_child()) {
                     if let Some(title) = content.first_child().and_downcast::<gtk::Label>() {
                         title.set_text(&site.name);
                         if let Some(subtitle) = title.next_sibling().and_downcast::<gtk::Label>() {

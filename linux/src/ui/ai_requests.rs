@@ -3,7 +3,7 @@
 
 //! What is sent to the AI (port of `AIRequestViews.swift`): the Send window that shows one
 //! request exactly as it will go out (Settings > Assistant > "Show each request before sending",
-//! or ✦ AI > Show Next Request Before Sending), and the AI Request Log window.
+//! or ✦ AI > Privacy > Show Next Request Before Sending), and the AI Request Log window.
 
 use std::cell::Cell;
 use std::rc::Rc;

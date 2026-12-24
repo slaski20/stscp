@@ -18,7 +18,7 @@ func visibleTransfers(_ tasks: [TransferTask], limit: Int = maxRows) -> [Transfe
     }
     take(tasks.filter {
         switch $0.state {
-        case .running, .failed: return true
+        case .running, .failed, .interrupted: return true
         default: return false
         }
     })
@@ -28,11 +28,12 @@ func visibleTransfers(_ tasks: [TransferTask], limit: Int = maxRows) -> [Transfe
 }
 
 /// "Transfers", or with many items "Transfers · 120 of 5000 done · 3 failed".
-func transferSummary(total: Int, done: Int, failed: Int, cancelled: Int) -> String {
+func transferSummary(total: Int, done: Int, failed: Int, cancelled: Int, interrupted: Int = 0) -> String {
     guard total > 1 else { return "Transfers" }
     var text = "Transfers · \(done) of \(total) done"
     if failed > 0 { text += " · \(failed) failed" }
     if cancelled > 0 { text += " · \(cancelled) cancelled" }
+    if interrupted > 0 { text += " · \(interrupted) not finished" }
     return text
 }
 
@@ -40,27 +41,40 @@ struct TransferQueueView: View {
     @ObservedObject var queue: TransferQueue
     /// Called with the failure message when "Explain" is pressed on a failed transfer.
     var onExplain: (String) -> Void = { _ in }
+    /// Called with the transfers to run again when "Resume" or "Resume All" is pressed.
+    var onResume: ([TransferTask]) -> Void = { _ in }
 
     var body: some View {
         let tasks = queue.tasks
         let shown = visibleTransfers(tasks)
         let active = tasks.filter { $0.state.isActive }.count
+        let interrupted = tasks.filter { $0.state == .interrupted }.count
+        let resumable = tasks.filter(\.canResume)
         VStack(spacing: 0) {
             Divider()
             HStack {
                 Text(transferSummary(total: tasks.count,
                                      done: tasks.filter { $0.state == .completed }.count,
                                      failed: tasks.filter { if case .failed = $0.state { return true } else { return false } }.count,
-                                     cancelled: tasks.filter { $0.state == .cancelled }.count))
+                                     cancelled: tasks.filter { $0.state == .cancelled }.count,
+                                     interrupted: interrupted))
                     .font(.callout.bold())
                 Spacer()
-                if active > 0 {
+                if !resumable.isEmpty {
+                    Button("Resume All") {
+                        onResume(resumable)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.callout)
+                    .help("Continue every interrupted and failed transfer of this server")
+                }
+                if active + interrupted > 0 {
                     Button("Cancel All") {
                         queue.cancelAll()
                     }
                     .buttonStyle(.borderless)
                     .font(.callout)
-                    .help("Stop every queued and running transfer")
+                    .help("Stop every queued and running transfer, and give up the interrupted ones")
                 }
                 Button("Clear Finished") {
                     queue.clearFinished()
@@ -74,7 +88,7 @@ struct TransferQueueView: View {
             ScrollView {
                 LazyVStack(spacing: 6) {
                     ForEach(shown) { task in
-                        TransferRow(task: task, onExplain: onExplain) { queue.cancel(task) }
+                        TransferRow(task: task, onExplain: onExplain, onResume: { onResume([task]) }) { queue.cancel(task) }
                     }
                     if shown.count < tasks.count {
                         Text("… and \(tasks.count - shown.count) more not shown (\(active) left in the queue)")
@@ -95,6 +109,7 @@ struct TransferQueueView: View {
 private struct TransferRow: View {
     @ObservedObject var task: TransferTask
     let onExplain: (String) -> Void
+    let onResume: () -> Void
     let onCancel: () -> Void
 
     var body: some View {
@@ -125,13 +140,20 @@ private struct TransferRow: View {
                     .font(.callout)
                     .help("What went wrong and how to fix it")
             }
-            if task.state.isActive {
-                Spacer(minLength: 4)
+            if task.canResume {
+                if task.state == .interrupted { Spacer(minLength: 4) }
+                Button("Resume", action: onResume)
+                    .buttonStyle(.borderless)
+                    .font(.callout)
+                    .help(task.saved?.spec.isDirectory == true ? "Transfer the folder again" : "Continue from where it stopped")
+            }
+            if task.state.isActive || task.state == .interrupted {
+                if task.state.isActive { Spacer(minLength: 4) }
                 Button(action: onCancel) {
                     Image(systemName: "xmark.circle")
                 }
                 .buttonStyle(.borderless)
-                .help("Cancel this transfer")
+                .help(task.state == .interrupted ? "Give up this transfer" : "Cancel this transfer")
             }
         }
     }
@@ -140,7 +162,7 @@ private struct TransferRow: View {
         switch task.state {
         case .completed: return .successText
         case .failed: return .errorText
-        case .cancelled: return .warningText
+        case .cancelled, .interrupted: return .warningText
         default: return .accentColor
         }
     }
@@ -163,7 +185,7 @@ private struct TransferRow: View {
         case .completed:
             ProgressView(value: 1)
                 .frame(width: 160)
-        case .failed, .cancelled:
+        case .failed, .cancelled, .interrupted:
             ProgressView(value: 0)
                 .frame(width: 160)
         }
@@ -178,6 +200,7 @@ private struct TransferRow: View {
         case .completed: return ([task.isMove ? "Moved" : "Done"] + task.notes).joined(separator: " · ")
         case .failed(let message): return "Failed: \(message)"
         case .cancelled: return "Cancelled"
+        case .interrupted: return "Not finished" + (task.saved.map { " · \($0.site.name)" } ?? "")
         }
     }
 }

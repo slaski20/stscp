@@ -20,6 +20,7 @@ struct RowWidgets {
     progress: gtk::ProgressBar,
     status: gtk::Label,
     explain: gtk::Button,
+    resume: gtk::Button,
     cancel: gtk::Button,
     indeterminate: bool,
 }
@@ -39,7 +40,9 @@ fn visible_ids(tasks: &[Rc<TransferTask>], limit: usize) -> HashSet<u64> {
             chosen.insert(task.id);
         }
     };
-    take(&mut tasks.iter().filter(|t| matches!(t.state(), TransferState::Running(_) | TransferState::Failed(_))));
+    take(&mut tasks.iter().filter(|t| {
+        matches!(t.state(), TransferState::Running(_) | TransferState::Failed(_) | TransferState::Interrupted)
+    }));
     take(&mut tasks.iter().filter(|t| t.state() == TransferState::Queued));
     take(&mut tasks.iter().rev().filter(|t| matches!(t.state(), TransferState::Completed | TransferState::Cancelled)));
     chosen
@@ -50,11 +53,15 @@ pub struct TransferView {
     list: gtk::Box,
     title: gtk::Label,
     cancel_all: gtk::Button,
+    resume_all: gtk::Button,
     more: gtk::Label,
     queue: Rc<TransferQueue>,
     rows: RefCell<HashMap<u64, RowWidgets>>,
     on_explain: RefCell<Option<super::ExplainHandler>>,
+    on_resume: RefCell<Option<ResumeHandler>>,
 }
+
+type ResumeHandler = Rc<dyn Fn(Vec<Rc<TransferTask>>)>;
 
 impl TransferView {
     pub fn new(queue: Rc<TransferQueue>) -> Rc<Self> {
@@ -74,7 +81,11 @@ impl TransferView {
         cancel_all.set_tooltip_text(Some("Stop every queued and running transfer"));
         let clear = gtk::Button::with_label("Clear Finished");
         clear.add_css_class("flat");
+        let resume_all = gtk::Button::with_label("Resume All");
+        resume_all.add_css_class("flat");
+        resume_all.set_tooltip_text(Some("Continue every interrupted and failed transfer of this server"));
         header.append(&title);
+        header.append(&resume_all);
         header.append(&cancel_all);
         header.append(&clear);
         widget.append(&header);
@@ -104,11 +115,21 @@ impl TransferView {
             list,
             title,
             cancel_all: cancel_all.clone(),
+            resume_all: resume_all.clone(),
             more,
             queue: queue.clone(),
             rows: RefCell::new(HashMap::new()),
             on_explain: RefCell::new(None),
+            on_resume: RefCell::new(None),
         });
+        {
+            let weak = Rc::downgrade(&view);
+            resume_all.connect_clicked(move |_| {
+                if let Some(view) = weak.upgrade() {
+                    view.resume(view.queue.tasks().into_iter().filter(|t| t.can_resume()).collect());
+                }
+            });
+        }
         {
             let queue = queue.clone();
             clear.connect_clicked(move |_| queue.clear_finished());
@@ -174,14 +195,30 @@ impl TransferView {
         cancel.add_css_class("flat");
         cancel.set_tooltip_text(Some("Cancel this transfer"));
         row.append(&status);
+        let resume = gtk::Button::with_label("Resume");
+        resume.add_css_class("flat");
+        resume.set_visible(false);
         row.append(&explain);
+        row.append(&resume);
         row.append(&cancel);
-        RowWidgets { row, icon, progress, status, explain, cancel, indeterminate: false }
+        RowWidgets { row, icon, progress, status, explain, resume, cancel, indeterminate: false }
     }
 
     /// Called with the failure message when "Explain" is pressed on a failed transfer.
     pub fn set_explain_handler(&self, handler: impl Fn(String) + 'static) {
         *self.on_explain.borrow_mut() = Some(Rc::new(handler));
+    }
+
+    /// Called with the transfers to run again when "Resume" or "Resume All" is pressed.
+    pub fn set_resume_handler(&self, handler: impl Fn(Vec<Rc<TransferTask>>) + 'static) {
+        *self.on_resume.borrow_mut() = Some(Rc::new(handler));
+    }
+
+    fn resume(&self, tasks: Vec<Rc<TransferTask>>) {
+        let handler = self.on_resume.borrow().clone();
+        if let Some(handler) = handler {
+            handler(tasks);
+        }
     }
 
     pub fn refresh(self: &Rc<Self>) {
@@ -207,6 +244,12 @@ impl TransferView {
                     let handler = view.on_explain.borrow().clone();
                     if let (Some(handler), TransferState::Failed(message)) = (handler, task_ref.state()) {
                         handler(message);
+                    }
+                });
+                let (weak, task_ref) = (Rc::downgrade(self), task.clone());
+                widgets.resume.connect_clicked(move |_| {
+                    if let Some(view) = weak.upgrade() {
+                        view.resume(vec![task_ref.clone()]);
                     }
                 });
                 let (queue, id) = (self.queue.clone(), task.id);
@@ -245,13 +288,25 @@ impl TransferView {
                 }
                 TransferState::Failed(message) => (Some(0.0), format!("Failed: {message}"), "error"),
                 TransferState::Cancelled => (Some(0.0), "Cancelled".to_string(), "warning"),
+                TransferState::Interrupted => {
+                    let site = task.saved().map(|s| format!(" · {}", s.site.name)).unwrap_or_default();
+                    (Some(0.0), format!("Not finished{site}"), "warning")
+                }
             };
             if let Some(fraction) = fraction {
                 widgets.progress.set_fraction(fraction);
             }
             widgets.icon.add_css_class(class);
             widgets.explain.set_visible(matches!(state, TransferState::Failed(_)));
-            widgets.cancel.set_visible(state.is_active());
+            widgets.resume.set_visible(task.can_resume());
+            widgets.resume.set_tooltip_text(Some(if task.saved().is_some_and(|s| s.spec.is_directory) {
+                "Transfer the folder again"
+            } else {
+                "Continue from where it stopped"
+            }));
+            let interrupted = state == TransferState::Interrupted;
+            widgets.cancel.set_visible(state.is_active() || interrupted);
+            widgets.cancel.set_tooltip_text(Some(if interrupted { "Give up this transfer" } else { "Cancel this transfer" }));
             widgets.status.set_text(&text);
             widgets.status.set_tooltip_text(Some(&text));
         }
@@ -259,17 +314,19 @@ impl TransferView {
 
     /// Counts in the title, "Cancel All" while anything is left, and a line for hidden rows.
     fn update_header(&self, tasks: &[Rc<TransferTask>], shown: usize) {
-        let (mut active, mut done, mut failed, mut cancelled) = (0, 0, 0, 0);
+        let (mut active, mut done, mut failed, mut cancelled, mut interrupted) = (0, 0, 0, 0, 0);
         for task in tasks {
             match task.state() {
                 TransferState::Queued | TransferState::Running(_) => active += 1,
                 TransferState::Completed => done += 1,
                 TransferState::Failed(_) => failed += 1,
                 TransferState::Cancelled => cancelled += 1,
+                TransferState::Interrupted => interrupted += 1,
             }
         }
-        self.title.set_text(&transfer_summary(tasks.len(), done, failed, cancelled));
-        self.cancel_all.set_visible(active > 0);
+        self.title.set_text(&transfer_summary(tasks.len(), done, failed, cancelled, interrupted));
+        self.cancel_all.set_visible(active + interrupted > 0);
+        self.resume_all.set_visible(tasks.iter().any(|t| t.can_resume()));
         let hidden = tasks.len() - shown;
         self.more.set_visible(hidden > 0);
         if hidden > 0 {
@@ -279,7 +336,7 @@ impl TransferView {
 }
 
 /// "Transfers", or with many items "Transfers · 120 of 5000 done · 3 failed".
-fn transfer_summary(total: usize, done: usize, failed: usize, cancelled: usize) -> String {
+fn transfer_summary(total: usize, done: usize, failed: usize, cancelled: usize, interrupted: usize) -> String {
     if total <= 1 {
         return "Transfers".into();
     }
@@ -289,6 +346,9 @@ fn transfer_summary(total: usize, done: usize, failed: usize, cancelled: usize) 
     }
     if cancelled > 0 {
         text.push_str(&format!(" · {cancelled} cancelled"));
+    }
+    if interrupted > 0 {
+        text.push_str(&format!(" · {interrupted} not finished"));
     }
     text
 }
@@ -318,8 +378,9 @@ mod tests {
 
     #[test]
     fn summary_counts_outcomes() {
-        assert_eq!(transfer_summary(1, 0, 0, 0), "Transfers");
-        assert_eq!(transfer_summary(5000, 120, 3, 0), "Transfers · 120 of 5000 done · 3 failed");
-        assert_eq!(transfer_summary(10, 2, 0, 8), "Transfers · 2 of 10 done · 8 cancelled");
+        assert_eq!(transfer_summary(1, 0, 0, 0, 0), "Transfers");
+        assert_eq!(transfer_summary(5000, 120, 3, 0, 0), "Transfers · 120 of 5000 done · 3 failed");
+        assert_eq!(transfer_summary(10, 2, 0, 8, 0), "Transfers · 2 of 10 done · 8 cancelled");
+        assert_eq!(transfer_summary(3, 0, 0, 0, 3), "Transfers · 0 of 3 done · 3 not finished");
     }
 }

@@ -226,7 +226,7 @@ fn installed_confirm() -> Option<Confirm> {
     CONFIRM.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
-/// ✦ AI > Show Next Request Before Sending: the next request of any feature waits for Send.
+/// ✦ AI > Privacy > Show Next Request Before Sending: the next request of any feature waits for Send.
 pub fn preview_next_request(on: bool) {
     PREVIEW_NEXT.store(on, Ordering::SeqCst);
 }

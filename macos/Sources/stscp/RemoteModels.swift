@@ -130,6 +130,9 @@ final class RemotePanelModel: ObservableObject {
     @Published private(set) var freeSpace: Int64?
     @Published private(set) var roundTripMs: Int?
 
+    /// Site and the remote folder it showed last; opened on connecting when it still exists.
+    var lastFolder: (site: SiteProfile.ID, path: String)?
+
     private(set) var session: SSHSession
     private let makeSession: () -> SSHSession
     private var connectionID = UUID()
@@ -268,7 +271,12 @@ final class RemotePanelModel: ObservableObject {
             let home = try await newSession.remoteHomeDirectory()
             guard connectionID == requestID else { return }
             let requested = profile.remotePath.trimmingCharacters(in: .whitespaces)
-            let startPath = RemotePath.resolve(requested.isEmpty ? "." : requested, relativeTo: home)
+            var startPath = RemotePath.resolve(requested.isEmpty ? "." : requested, relativeTo: home)
+            if let lastFolder, lastFolder.site == profile.id {
+                let kinds = try? await newSession.itemKinds([lastFolder.path])
+                guard connectionID == requestID else { return }
+                if kinds == [.directory] { startPath = lastFolder.path }
+            }
             self.home = home
             // The log survives reconnecting to the same site, not switching to another one.
             journal.bind(to: profile.id.uuidString)

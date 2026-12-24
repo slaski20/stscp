@@ -83,7 +83,7 @@ struct AssistantSettingsSection: View {
             SettingsCardHeader(title: "Requests to the AI", symbol: "paperplane.fill", color: SettingsPage.assistant.color)
         } footer: {
             Text("stscp shows exactly what goes to the model and waits for Send. To check just one request, use "
-                + "✦ AI > Show Next Request Before Sending.")
+                + "✦ AI > Privacy > Show Next Request Before Sending.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

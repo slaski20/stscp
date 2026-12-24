@@ -319,7 +319,7 @@ actor SSHSession {
     private var password: String?
     private let run: @Sendable (String, [String], [String: String]) async throws -> ProcessResult
     /// (producer, its environment, consumer, its environment)
-    private let runPipeline: @Sendable (PipelineStage, [String: String], PipelineStage, [String: String]) async throws
+    let runPipeline: @Sendable (PipelineStage, [String: String], PipelineStage, [String: String]) async throws
         -> (ProcessResult, ProcessResult)
 
     /// Probe the host key before connecting (off for stubbed test sessions).
@@ -338,10 +338,16 @@ actor SSHSession {
     }
 
     /// Test seam that also receives the extra environment (used for password authentication).
+    /// `pipeline` runs the two stages of a pipeline together, for tests that need the data to flow.
     init(runWithEnvironment: @escaping @Sendable (String, [String], [String: String]) async throws -> ProcessResult,
-         verifyHostKeys: Bool = false) {
+         verifyHostKeys: Bool = false,
+         pipeline: (@Sendable (PipelineStage, PipelineStage) async throws -> (ProcessResult, ProcessResult))? = nil) {
         self.verifyHostKeys = verifyHostKeys
         self.run = runWithEnvironment
+        if let pipeline {
+            self.runPipeline = { producer, _, consumer, _ in try await pipeline(producer, consumer) }
+            return
+        }
         self.runPipeline = { producer, producerEnvironment, consumer, consumerEnvironment in
             (try await runWithEnvironment(producer.executable, producer.arguments, producerEnvironment),
              try await runWithEnvironment(consumer.executable, consumer.arguments, consumerEnvironment))
@@ -615,7 +621,7 @@ actor SSHSession {
         return RemoteStamp(size: size, modified: modified)
     }
 
-    private func failure(_ result: ProcessResult, _ fallback: String) -> SSHError {
+    func failure(_ result: ProcessResult, _ fallback: String) -> SSHError {
         let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         return SSHError.commandFailed(detail.isEmpty ? fallback : detail)
     }

@@ -47,6 +47,10 @@ struct SiteProfile: Identifiable, Codable, Hashable, Sendable {
     /// `StrictHostKeyChecking=yes`: connect only when the host key is already known (stscp asks to
     /// confirm a new key first), never accept one silently.
     var strictHostKey: Bool = false
+    /// Groups sites in the Site Manager; empty for none.
+    var folder: String = ""
+    /// Connecting shows the folders both panels had last time (see `LastFolders`).
+    var reopenFolders: Bool = true
 
     var isValid: Bool {
         let invalid = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
@@ -61,11 +65,41 @@ struct SiteProfile: Identifiable, Codable, Hashable, Sendable {
         "\(username)@\(host):\(port)"
     }
 
+    /// Site Manager search: every word of `query` is somewhere in the name, folder,
+    /// `user@host:port` or the jump hosts, in any letter case. An empty query matches every site.
+    func matches(_ query: String) -> Bool {
+        let text = "\(name) \(folder) \(subtitle) \(proxyJump)".lowercased()
+        return query.lowercased().split(whereSeparator: \.isWhitespace).allSatisfy { text.contains($0) }
+    }
+
     /// The jump hosts, if any (`ProxyJump`), trimmed.
     var jump: String? {
         let trimmed = proxyJump.trimmingCharacters(in: .whitespaces)
         return trimmed.isEmpty ? nil : trimmed
     }
+
+    var folderName: String { folder.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// Whether both lead to the same account on the same server, whatever else differs.
+    func isSameServer(as other: SiteProfile) -> Bool {
+        host.lowercased() == other.host.lowercased() && port == other.port && username == other.username
+            && jump == other.jump
+    }
+
+    /// The sites as the Site Manager lists them: first those without a folder (`""`), then the
+    /// folders by name, each keeping the saved order of its sites.
+    static func grouped(_ sites: [SiteProfile]) -> [SiteGroup] {
+        Dictionary(grouping: sites, by: \.folderName)
+            .map { SiteGroup(folder: $0.key, sites: $0.value) }
+            .sorted { ($0.folder.lowercased(), $0.folder) < ($1.folder.lowercased(), $1.folder) }
+    }
+}
+
+struct SiteGroup: Identifiable, Equatable {
+    /// Empty for the sites without a folder.
+    let folder: String
+    let sites: [SiteProfile]
+    var id: String { folder }
 }
 
 extension SiteProfile {
@@ -84,6 +118,8 @@ extension SiteProfile {
         proxyJump = try container.decodeIfPresent(String.self, forKey: .proxyJump) ?? defaults.proxyJump
         aiPolicy = (try? container.decodeIfPresent(AIPolicy.self, forKey: .aiPolicy)) ?? defaults.aiPolicy
         strictHostKey = (try? container.decodeIfPresent(Bool.self, forKey: .strictHostKey)) ?? defaults.strictHostKey
+        folder = (try? container.decodeIfPresent(String.self, forKey: .folder)) ?? defaults.folder
+        reopenFolders = (try? container.decodeIfPresent(Bool.self, forKey: .reopenFolders)) ?? defaults.reopenFolders
     }
 }
 
@@ -152,6 +188,14 @@ final class SiteStore: ObservableObject {
             sites[index] = site
         } else {
             sites.append(site)
+        }
+        save()
+    }
+
+    /// Renames a folder of the Site Manager; an empty name takes its sites out of it.
+    func renameFolder(_ from: String, to: String) {
+        for index in sites.indices where sites[index].folderName == from {
+            sites[index].folder = to.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         save()
     }

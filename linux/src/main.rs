@@ -9,6 +9,7 @@ mod ai_log;
 mod ai_preview;
 mod background;
 mod batch_rename;
+mod breadcrumbs;
 mod claude;
 mod cleanup;
 mod command_agent;
@@ -20,6 +21,8 @@ mod error_help;
 mod folder_sync;
 mod http;
 mod journal;
+mod last_folders;
+mod launch;
 mod launchers;
 mod llm;
 mod local_copy;
@@ -43,6 +46,7 @@ mod sorting;
 mod ssh;
 mod ssh_config;
 mod transfer_queue;
+mod transfer_store;
 mod ui;
 mod untrusted;
 mod util;
@@ -56,6 +60,7 @@ use gtk::{gdk, gio, glib};
 
 use settings::Settings;
 use site::SiteStore;
+use transfer_store::TransferStore;
 use ui::tabs::MainWindow;
 
 pub const APP_ID: &str = "io.github.slaski20.stscp";
@@ -85,7 +90,15 @@ const CSS: &str = r#"
 }
 .stscp-panel image.accent { color: @theme_selected_bg_color; }
 .stscp-panel-header .heading { font-weight: 700; }
-entry.stscp-path { font-family: monospace; font-size: 0.92em; }
+entry.stscp-path { font-family: monospace; font-size: 0.92em; min-height: 26px; }
+.stscp-crumbs button { min-height: 20px; min-width: 12px; padding: 2px 5px; border-radius: 6px; font-weight: normal; }
+.stscp-crumbs button:hover { background-color: alpha(@theme_selected_bg_color, 0.15); }
+.stscp-crumbs .current { font-weight: 600; padding: 0 5px; }
+
+/* Folders in the Site Manager list. */
+.stscp-site-folder { font-size: 0.9em; font-weight: 600; color: alpha(@theme_fg_color, 0.72); }
+.stscp-site-folder button { min-height: 20px; min-width: 20px; padding: 2px; opacity: 0.5; }
+.stscp-site-folder button:hover, .stscp-site-folder button:focus { opacity: 1; }
 .stscp-panel-header entry.search { border-radius: 8px; }
 
 /* File lists: roomier rows, quieter column titles. */
@@ -93,11 +106,17 @@ columnview.data-table > listview > row > cell { padding-top: 5px; padding-bottom
 columnview.data-table > header > button { font-size: 0.88em; font-weight: 600; color: alpha(@theme_fg_color, 0.65); }
 columnview.data-table > listview > row:hover:not(:selected) { background-color: alpha(@theme_fg_color, 0.04); }
 
+/* All Commands. */
+.stscp-groups button { min-height: 24px; padding: 2px 10px; border-radius: 999px; font-weight: normal; }
+.stscp-groups button:checked { background-color: alpha(@theme_selected_bg_color, 0.22); font-weight: 600; }
+.stscp-group-title { font-size: 0.88em; font-weight: 700; color: alpha(@theme_fg_color, 0.72); padding: 12px 6px 4px 6px; }
+
 /* Transfer list. */
 .stscp-transfers { background-color: alpha(@theme_fg_color, 0.02); }
 
 image.success { color: @success_color; }
 image.error { color: @error_color; }
+image.warning { color: @warning_color; }
 
 /* Status line under each panel. */
 .stscp-status {
@@ -143,12 +162,30 @@ fn install_style() {
 }
 
 fn main() -> glib::ExitCode {
-    let app = gtk::Application::builder().application_id(APP_ID).build();
+    // Checked here, so a wrong option is reported in the terminal it was typed in, also when
+    // another stscp process is running and opens the window.
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    match launch::parse(&args) {
+        Ok(launch::Launch::Help) => {
+            println!("{}", launch::USAGE);
+            return glib::ExitCode::SUCCESS;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("stscp: {error}\n\n{}", launch::USAGE);
+            return glib::ExitCode::from(2);
+        }
+    }
+    let app = gtk::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
     let settings: Rc<RefCell<Option<Rc<Settings>>>> = Rc::new(RefCell::new(None));
     let sites: Rc<RefCell<Option<Rc<RefCell<SiteStore>>>>> = Rc::new(RefCell::new(None));
+    let transfers: Rc<RefCell<Option<Rc<TransferStore>>>> = Rc::new(RefCell::new(None));
 
     {
-        let (settings, sites) = (settings.clone(), sites.clone());
+        let (settings, sites, transfers) = (settings.clone(), sites.clone(), transfers.clone());
         app.connect_startup(move |app| {
             glib::set_application_name("stscp");
             install_style();
@@ -156,12 +193,14 @@ fn main() -> glib::ExitCode {
             let store = Rc::new(RefCell::new(SiteStore::new(None)));
             *settings.borrow_mut() = Some(prefs.clone());
             *sites.borrow_mut() = Some(store.clone());
+            let unfinished = TransferStore::new(None);
+            *transfers.borrow_mut() = Some(unfinished.clone());
 
             let new_window = gio::SimpleAction::new("new-window", None);
             {
-                let (app, prefs, store) = (app.clone(), prefs.clone(), store.clone());
+                let (app, prefs, store, unfinished) = (app.clone(), prefs.clone(), store.clone(), unfinished.clone());
                 new_window.connect_activate(move |_, _| {
-                    MainWindow::new(&app, prefs.clone(), store.clone());
+                    MainWindow::new(&app, prefs.clone(), store.clone(), unfinished.clone());
                 });
             }
             app.add_action(&new_window);
@@ -228,6 +267,7 @@ fn main() -> glib::ExitCode {
                 ("win.site-manager", &["<Ctrl><Shift>s"]),
                 ("win.disconnect", &["<Ctrl><Shift>d"]),
                 ("win.toggle-right-panel", &["<Ctrl><Shift>l"]),
+                ("win.edit-path", &["<Ctrl>l"]),
                 ("win.focus-local", &["<Ctrl>1"]),
                 ("win.focus-remote", &["<Ctrl>2"]),
                 ("win.shortcuts", &["<Ctrl>question"]),
@@ -252,11 +292,38 @@ fn main() -> glib::ExitCode {
         });
     }
     {
-        let (settings, sites) = (settings.clone(), sites.clone());
+        let (settings, sites, transfers) = (settings.clone(), sites.clone(), transfers.clone());
         app.connect_activate(move |app| {
             // Every launch opens a window, like the macOS WindowGroup.
-            let (Some(prefs), Some(store)) = (settings.borrow().clone(), sites.borrow().clone()) else { return };
-            MainWindow::new(app, prefs, store);
+            let (Some(prefs), Some(store), Some(unfinished)) =
+                (settings.borrow().clone(), sites.borrow().clone(), transfers.borrow().clone())
+            else {
+                return;
+            };
+            MainWindow::new(app, prefs, store, unfinished);
+        });
+    }
+    {
+        let (settings, sites, transfers) = (settings.clone(), sites.clone(), transfers.clone());
+        app.connect_command_line(move |app, command| {
+            let args: Vec<String> =
+                command.arguments().iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+            match launch::parse(&args) {
+                Ok(launch::Launch::Site(site)) => {
+                    let (Some(prefs), Some(store), Some(unfinished)) =
+                        (settings.borrow().clone(), sites.borrow().clone(), transfers.borrow().clone())
+                    else {
+                        return 1;
+                    };
+                    let profile = site.resolve(&store.borrow().sites);
+                    if let Some(tab) = MainWindow::new(app, prefs, store, unfinished).current() {
+                        tab.open_site(profile);
+                    }
+                }
+                Ok(_) => app.activate(),
+                Err(_) => return 2,
+            }
+            0
         });
     }
     app.run()

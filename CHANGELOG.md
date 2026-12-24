@@ -4,6 +4,35 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [0.4.0] - 2026-12-24
+
+### Added
+
+- Search in the Site Manager, by name, user, host or jump host.
+- Command-line options (`stscp --host=… --user=… --path=…`) that open a window connected to a
+  server, for other programs such as stcmd.
+- Unfinished transfers survive closing stscp. **Resume** continues a big file from where it stopped
+  and checks the whole file with SHA-256 at the end.
+- Folders in the Site Manager.
+- Clickable path in both panels: one click to any parent folder; ⌘L / Ctrl+L to type a path.
+- Connecting shows the folders used last time on the site (can be turned off per site).
+
+### Changed
+
+- All Commands (⌘⇧P / Ctrl+Shift+P) is grouped into Files, Servers, Window and Assistant, with
+  buttons that show one group.
+- Shorter menus: the main menu and Commander menu use the same groups as submenus; the ✦ AI menu
+  has Server Tools and Privacy submenus.
+- The assistant uses Claude Opus 5.6 (was 5.5) at the same price. Anthropic keeps its requests for
+  30 days, so API accounts with zero data retention cannot use it.
+- Ubuntu: updated library versions.
+
+### Fixed
+
+- Ubuntu: the ✦ AI menu showed its shortcuts twice.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added

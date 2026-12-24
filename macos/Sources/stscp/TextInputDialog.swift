@@ -8,8 +8,13 @@ struct TextInputDialog: View {
     let message: String
     @Binding var text: String
     let confirmTitle: String
+    var allowsEmpty = false
     let onCancel: () -> Void
     let onConfirm: () -> Void
+
+    private var canConfirm: Bool {
+        allowsEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -24,7 +29,7 @@ struct TextInputDialog: View {
                 .textFieldStyle(.roundedBorder)
                 .onSubmit {
                     // Return bypasses the disabled button, so apply the same rule here.
-                    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                    guard canConfirm else { return }
                     onConfirm()
                 }
 
@@ -34,7 +39,7 @@ struct TextInputDialog: View {
                     .keyboardShortcut(.cancelAction)
                 Button(confirmTitle, action: onConfirm)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!canConfirm)
             }
         }
         .padding(20)

@@ -20,6 +20,7 @@ use crate::site::{new_id, AuthMethod, SiteProfile};
 
 mod find;
 mod host_keys;
+mod resume;
 mod transfers;
 mod trash;
 #[cfg(test)]
@@ -180,7 +181,8 @@ pub fn parse_tree(output: &str, limit: usize) -> (Vec<TreeEntry>, bool) {
     (entries, false)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Direction {
     Upload,
     Download,

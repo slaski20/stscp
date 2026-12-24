@@ -500,7 +500,7 @@ pub fn show(parent: &impl IsA<gtk::Window>, settings: Rc<Settings>) {
     }));
     content.append(&footnote(
         "stscp shows exactly what goes to the model and waits for Send. To check just one request, use \
-         ✦ AI > Show Next Request Before Sending.",
+         ✦ AI > Privacy > Show Next Request Before Sending.",
     ));
     let limit_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let limit_label = gtk::Label::new(Some("Daily token limit (0 = none)"));

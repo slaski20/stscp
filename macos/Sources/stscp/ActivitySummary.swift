@@ -5,9 +5,7 @@ import Foundation
 
 /// One finished transfer, kept by the transfer queue (in memory only).
 struct TransferRecord: Equatable, Sendable {
-    enum Direction: Equatable, Sendable { case upload, download }
-
-    let direction: Direction
+    let direction: TransferDirection
     let local: String
     let remote: String
     let isDirectory: Bool
@@ -286,7 +284,7 @@ enum ActivitySummary {
     - Command bar (⌘K): a task in the user's own words becomes a plan that runs after approval.
     - Smart search (⌘⇧F), Quick View (⌘Y), batch rename (⇧F2).
     - Deletes go to the server trash with Undo; the Operation Log can empty it.
-    - Commander menu: What Takes Space on the Server?, Duplicates and Junk, What Happened Then? (logs).
+    - Commander > Assistant menu: What Takes Space on the Server?, Duplicates and Junk, What Happened Then? (logs).
 
     Write a short summary of what the user did (2-4 sentences), then at most 4 numbered suggestions that would save time, \
     bandwidth or disk space, each based on the data given and naming the stscp feature or setting to use. Do not repeat \

@@ -19,9 +19,10 @@ struct RemotePanelView: View {
     var onExplain: (String) -> Void = { _ in }
     /// Shows this Mac in this panel instead of a server (⌘⇧L).
     var onShowThisMac: () -> Void = {}
+    /// The path is a text field (⌘L).
+    @Binding var isEditingPath: Bool
 
     @State private var isDropTargeted = false
-    @State private var pathFieldText = ""
 
     private let sizeFormatter = ByteCountFormatter()
 
@@ -51,12 +52,6 @@ struct RemotePanelView: View {
             .onTapGesture { onActivate() }
             .onChange(of: model.selection) { _ in onActivate() }
         }
-    }
-
-    private func navigateToTypedPath() {
-        let trimmed = pathFieldText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, model.isConnected else { return }
-        Task { await model.navigate(to: trimmed) }
     }
 
     private func handleDrop(_ pasteboard: NSPasteboard) -> Bool {
@@ -163,13 +158,10 @@ struct RemotePanelView: View {
                     .font(.headline)
 
                 if model.isConnected {
-                    TextField("Path", text: $pathFieldText, onCommit: navigateToTypedPath)
-                        .textFieldStyle(.plain)
-                        .font(.system(.callout, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .onAppear { pathFieldText = model.currentPath }
-                        .onChange(of: model.currentPath) { newValue in pathFieldText = newValue }
+                    PathBarView(path: model.currentPath, isEditing: $isEditingPath) { path in
+                        onActivate()
+                        Task { await model.navigate(to: path) }
+                    }
                 } else if let profile = model.profile {
                     Text(profile.subtitle)
                         .font(.callout)
@@ -181,7 +173,7 @@ struct RemotePanelView: View {
                         .controlSize(.small)
                 }
 
-                Spacer()
+                if !model.isConnected { Spacer() }
 
                 if model.isConnected {
                     Button {

@@ -59,6 +59,10 @@ fn lenient<'de, D: Deserializer<'de>, T: Default + serde::de::DeserializeOwned>(
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
+fn lenient_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?.as_bool().unwrap_or(true))
+}
+
 pub fn new_id() -> String {
     gtk::glib::uuid_string_random().to_uppercase()
 }
@@ -88,6 +92,11 @@ pub struct SiteProfile {
     /// `StrictHostKeyChecking=yes`: connect only when the host key is already known (stscp asks
     /// to confirm a new key first), never accept one silently.
     pub strict_host_key: bool,
+    /// Folder of the Site Manager list the site is in; empty = none.
+    pub folder: String,
+    /// Connecting opens the folders used last on this site (see `last_folders`) instead of `remote_path`.
+    #[serde(deserialize_with = "lenient_true")]
+    pub reopen_folders: bool,
 }
 
 impl Default for SiteProfile {
@@ -104,6 +113,8 @@ impl Default for SiteProfile {
             proxy_jump: String::new(),
             ai_policy: AiPolicy::Any,
             strict_host_key: false,
+            folder: String::new(),
+            reopen_folders: true,
         }
     }
 }
@@ -127,10 +138,44 @@ impl SiteProfile {
         format!("{}@{}:{}", self.username, self.host, self.port)
     }
 
+    /// The same server and account: a transfer of one may be resumed over a connection of the other.
+    pub fn same_server(&self, other: &SiteProfile) -> bool {
+        self.host.eq_ignore_ascii_case(&other.host)
+            && self.port == other.port
+            && self.username == other.username
+            && self.jump() == other.jump()
+    }
+
+    /// The Site Manager folder, trimmed; empty = none.
+    pub fn folder(&self) -> &str {
+        self.folder.trim()
+    }
+
+    /// Site Manager search: every word of `query` is somewhere in the name, folder, `user@host:port`
+    /// or the jump hosts, in any letter case. An empty query matches every site.
+    pub fn matches(&self, query: &str) -> bool {
+        let text = format!("{} {} {} {}", self.name, self.folder, self.subtitle(), self.proxy_jump).to_lowercase();
+        query.to_lowercase().split_whitespace().all(|word| text.contains(word))
+    }
+
     /// The jump hosts, if any (`ProxyJump`), trimmed.
     pub fn jump(&self) -> Option<&str> {
         Some(self.proxy_jump.trim()).filter(|j| !j.is_empty())
     }
+}
+
+/// The sites as the Site Manager lists them: first those without a folder (`""`), then the
+/// folders by name, each keeping the saved order of its sites.
+pub fn grouped(sites: &[SiteProfile]) -> Vec<(String, Vec<SiteProfile>)> {
+    let mut groups: Vec<(String, Vec<SiteProfile>)> = Vec::new();
+    for site in sites {
+        match groups.iter_mut().find(|(folder, _)| folder == site.folder()) {
+            Some((_, members)) => members.push(site.clone()),
+            None => groups.push((site.folder().to_string(), vec![site.clone()])),
+        }
+    }
+    groups.sort_by_key(|(folder, _)| (folder.to_lowercase(), folder.clone()));
+    groups
 }
 
 thread_local! {
@@ -216,6 +261,14 @@ impl SiteStore {
         self.save();
     }
 
+    /// Renames a folder of the Site Manager; an empty name takes its sites out of it.
+    pub fn rename_folder(&mut self, from: &str, to: &str) {
+        for site in self.sites.iter_mut().filter(|s| s.folder() == from) {
+            site.folder = to.trim().to_string();
+        }
+        self.save();
+    }
+
     pub fn delete(&mut self, id: &str) {
         self.sites.retain(|s| s.id != id);
         self.save();
@@ -276,6 +329,54 @@ mod tests {
         assert_eq!(SiteStore::new(Some(path)).sites[0].auth_method, AuthMethod::Password);
         session_passwords::remove(&site.id);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn search_finds_sites_by_name_address_and_jump_host() {
+        let site = SiteProfile {
+            name: "Sklep Łódź".into(),
+            host: "web1.example.com".into(),
+            port: 2222,
+            username: "deploy".into(),
+            proxy_jump: "admin@bastion.example.com".into(),
+            ..Default::default()
+        };
+        for query in ["", "  ", "sklep", "łÓDŹ", "WEB1", "deploy@web1", ":2222", "bastion", "example skl"] {
+            assert!(site.matches(query), "{query}");
+        }
+        for query in ["web2", "sklep web2"] {
+            assert!(!site.matches(query), "{query}");
+        }
+    }
+
+    #[test]
+    fn sites_are_grouped_by_folder() {
+        let site = |name: &str, folder: &str| SiteProfile { name: name.into(), folder: folder.into(), ..Default::default() };
+        let mut sites = vec![site("a", "work"), site("b", ""), site("c", "Home"), site("d", " work "), site("e", "")];
+        let names = |sites: &[SiteProfile]| -> Vec<(String, Vec<String>)> {
+            grouped(sites).into_iter().map(|(f, s)| (f, s.into_iter().map(|s| s.name).collect())).collect()
+        };
+        let expected = |groups: &[(&str, &[&str])]| -> Vec<(String, Vec<String>)> {
+            groups.iter().map(|(f, s)| (f.to_string(), s.iter().map(|n| n.to_string()).collect())).collect()
+        };
+        assert_eq!(names(&sites), expected(&[("", &["b", "e"]), ("Home", &["c"]), ("work", &["a", "d"])]));
+        assert!(sites[0].matches("work a"));
+
+        let dir = temp_dir();
+        let mut store = SiteStore::new(Some(dir.join("sites.json")));
+        store.sites = std::mem::take(&mut sites);
+        store.rename_folder("work", " Home ");
+        let reloaded = SiteStore::new(Some(dir.join("sites.json")));
+        assert_eq!(names(&reloaded.sites), expected(&[("", &["b", "e"]), ("Home", &["a", "c", "d"])]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_sites_have_no_folder_and_reopen_the_last_one() {
+        let sites: Vec<SiteProfile> =
+            serde_json::from_str(r#"[{"host":"h"},{"host":"i","folder":"Work","reopenFolders":false}]"#).unwrap();
+        assert_eq!((sites[0].folder(), sites[0].reopen_folders), ("", true));
+        assert_eq!((sites[1].folder(), sites[1].reopen_folders), ("Work", false));
     }
 
     #[test]
