@@ -156,7 +156,7 @@ private func finished(_ task: TransferTask) async throws {
         #expect(try String(contentsOfFile: trashed, encoding: .utf8) == "mine")
     }
 
-    @Test @MainActor func unfinishedTransfersOutliveTheApp() throws {
+    @Test @MainActor func unfinishedTransfersOutliveTheApp() async throws {
         let folder = try TemporaryFolder()
         defer { folder.remove() }
         let files = folder.url.appendingPathComponent("transfers")
@@ -170,9 +170,16 @@ private func finished(_ task: TransferTask) async throws {
         // Another stscp running at the same time leaves them alone; after a crash it takes them.
         #expect(TransferStore(folder: files).claim().isEmpty)
         store = nil
-        let next = TransferStore(folder: files)
+        // Processes other tests are just starting hold a copy of the lock for a moment.
+        var next = TransferStore(folder: files)
+        var claimed = next.claim()
+        for _ in 0..<500 where claimed.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            next = TransferStore(folder: files)
+            claimed = next.claim()
+        }
         queue.keepUnfinished(in: next)
-        queue.restore(next.claim())
+        queue.restore(claimed)
         #expect(queue.unfinished == saved)
         #expect(next.claim().isEmpty)
         // A closed tab leaves them to the next one, and giving up removes the file.
