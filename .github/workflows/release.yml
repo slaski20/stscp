@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to attach the DMG to (e.g. v0.2.0)
+        description: Release tag to attach the DMG to (e.g. v0.3.0)
         required: true
 
 permissions:
@@ -19,19 +19,22 @@ permissions:
 
 jobs:
   dmg:
-    runs-on: macos-15
+    # Intel runner: hosted arm64 macOS runners are often out of capacity. The DMG is universal.
+    runs-on: macos-15-intel
     defaults:
       run:
         working-directory: macos
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
 
-      - name: Build DMG
-        run: scripts/build-dmg.sh
+      - name: Build DMG (universal)
+        run: |
+          scripts/build-macos.sh --arch universal
+          mv build/stscp_*_macos-universal.dmg "build/stscp-${TAG#v}.dmg"
 
       - name: Attach to the release
         env:

@@ -37,6 +37,11 @@ struct DropTargetContainer<Content: View>: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: ContainerView, context: Context) {
+        // The accepted types can change (a local panel takes local rows only while the other panel is local too).
+        if Set(nsView.registeredDraggedTypes) != Set(acceptedTypes) {
+            nsView.unregisterDraggedTypes()
+            nsView.registerForDraggedTypes(acceptedTypes)
+        }
         nsView.onEntered = onEntered
         nsView.onExited = onExited
         nsView.onPerform = onPerform

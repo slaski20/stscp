@@ -31,6 +31,8 @@ pub enum Operation {
     Trash(Vec<TrashedItem>),
     Rename { from: String, to: String },
     CreateFolder(String),
+    /// A new empty file; Undo moves it to the server trash (it may have been edited since).
+    CreateFile(String),
     ChangeMode(Vec<ModeChange>),
     /// A file on the server was replaced (upload, edit, restore); its previous content was saved
     /// as `version` (see `versions`). Undo puts that version back, saving the current content first.
@@ -58,6 +60,7 @@ impl JournalEntry {
                 }
                 Operation::Rename { from, to } => lines.push(format!("{from} → {}", remote_path::name(to))),
                 Operation::CreateFolder(path) => lines.push(format!("New folder {path}")),
+                Operation::CreateFile(path) => lines.push(format!("New file {path}")),
                 Operation::ChangeMode(changes) => lines.extend(changes.iter().map(|c| {
                     format!("{}: {} → {}", c.path, crate::permissions::octal(c.from), crate::permissions::octal(c.to))
                 })),
@@ -215,6 +218,18 @@ pub fn undo(session: &SshSession, entry: &JournalEntry) -> UndoResult {
                     remaining.push(operation.clone());
                 }
             }
+            Operation::CreateFile(path) => match session.move_to_trash(std::slice::from_ref(path)) {
+                Ok(outcomes) => {
+                    if let Some(crate::ssh::TrashOutcome::Failed(reason)) = outcomes.into_iter().next() {
+                        errors.push(reason.trim().to_string());
+                        remaining.push(operation.clone());
+                    }
+                }
+                Err(error) => {
+                    errors.push(error.to_string().trim().to_string());
+                    remaining.push(operation.clone());
+                }
+            },
             Operation::ChangeMode(changes) => {
                 let wanted: Vec<(String, u32)> = changes.iter().map(|c| (c.path.clone(), c.from)).collect();
                 match session.change_modes(&wanted) {

@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        AIRequestPrompt.install()
     }
 }
 
@@ -28,6 +29,7 @@ struct StscpApp: App {
             CommandGroup(after: .newItem) {
                 NewTabCommand()
             }
+            // The same groups as All Commands.
             CommandMenu("Commander") {
                 Button("All Commands...") {
                     NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.palette)
@@ -36,165 +38,186 @@ struct StscpApp: App {
 
                 Divider()
 
-                Button("Focus local panel") {
-                    NotificationCenter.default.post(name: .focusCommanderPanel, object: PanelSide.local)
-                }
-                .keyboardShortcut("1", modifiers: [.command])
+                Menu("Files") {
+                    // Like a two-panel commander: F5 copies and F6 moves from the active panel to the other one.
+                    Button("Copy to Other Panel") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.copy)
+                    }
+                    .keyboardShortcut(Self.functionKey(NSF5FunctionKey), modifiers: [])
 
-                Button("Focus remote panel") {
-                    NotificationCenter.default.post(name: .focusCommanderPanel, object: PanelSide.remote)
-                }
-                .keyboardShortcut("2", modifiers: [.command])
+                    Button("Move to Other Panel") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.move)
+                    }
+                    .keyboardShortcut(Self.functionKey(NSF6FunctionKey), modifiers: [])
 
-                Divider()
+                    Button("View in Editor") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.viewFile)
+                    }
+                    .keyboardShortcut(Self.functionKey(NSF3FunctionKey), modifiers: [])
 
-                Button("Command...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.commandBar)
-                }
-                .keyboardShortcut("k", modifiers: [.command])
+                    // A remote file is uploaded again each time the editor saves it.
+                    Button("Edit in Editor") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.editFile)
+                    }
+                    .keyboardShortcut(Self.functionKey(NSF4FunctionKey), modifiers: [])
 
-                Button("Smart Search...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.smartSearch)
-                }
-                .keyboardShortcut("f", modifiers: [.command, .shift])
+                    Button("Quick View") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.quickView)
+                    }
+                    .keyboardShortcut("y", modifiers: [.command])
 
-                Button("Site Manager...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.siteManager)
-                }
-                .keyboardShortcut("s", modifiers: [.command, .shift])
+                    Button("Rename") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.rename)
+                    }
+                    .keyboardShortcut(.return, modifiers: [.command])
 
-                Button("Disconnect") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.disconnect)
-                }
-                .keyboardShortcut("d", modifiers: [.command, .shift])
+                    Button("Rename Items...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.batchRename)
+                    }
+                    .keyboardShortcut(Self.functionKey(NSF2FunctionKey), modifiers: [.shift])
 
-                Divider()
+                    Button("New Folder") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.newFolder)
+                    }
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
 
-                // Like a two-panel commander: F5 copies and F6 moves from the active panel to the other one.
-                Button("Copy to Other Panel") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.copy)
-                }
-                .keyboardShortcut(Self.functionKey(NSF5FunctionKey), modifiers: [])
+                    Button("New File") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.newFile)
+                    }
+                    .keyboardShortcut("n", modifiers: [.command, .option])
 
-                Button("Move to Other Panel") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.move)
-                }
-                .keyboardShortcut(Self.functionKey(NSF6FunctionKey), modifiers: [])
+                    Button("Delete") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.delete)
+                    }
+                    .keyboardShortcut(.delete, modifiers: [.command])
 
-                Button("Rename") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.rename)
-                }
-                .keyboardShortcut(.return, modifiers: [.command])
+                    Button("Permissions...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.changePermissions)
+                    }
 
-                Button("Rename Items...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.batchRename)
-                }
-                .keyboardShortcut(Self.functionKey(NSF2FunctionKey), modifiers: [.shift])
-
-                Button("Permissions...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.changePermissions)
-                }
-
-                Button("Compare & Sync Folders...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.compareFolders)
-                }
-                .keyboardShortcut("c", modifiers: [.command, .shift])
-
-                Button("Versions...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.versions)
-                }
-                .keyboardShortcut("v", modifiers: [.command, .shift])
-
-                Button("Copy to Another Server...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.copyToServer)
-                }
-                .keyboardShortcut("x", modifiers: [.command, .shift])
-
-                Button("Send to Servers...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.sendToServers)
-                }
-                .keyboardShortcut("u", modifiers: [.command, .shift])
-
-                Button("New Folder") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.newFolder)
-                }
-                .keyboardShortcut("n", modifiers: [.command, .shift])
-
-                Button("Delete") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.delete)
-                }
-                .keyboardShortcut(.delete, modifiers: [.command])
-
-                Button("Refresh") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.refresh)
-                }
-                .keyboardShortcut("r", modifiers: [.command])
-
-                // ⌘Z stays with text fields; server changes are undone with ⌥⌘Z.
-                Button("Undo Last Server Change") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.undo)
-                }
-                .keyboardShortcut("z", modifiers: [.command, .option])
-
-                Button("Operation Log...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.operationLog)
+                    Button("Compare & Sync Folders...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.compareFolders)
+                    }
+                    .keyboardShortcut("c", modifiers: [.command, .shift])
                 }
 
-                Button("Activity Summary...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.activitySummary)
+                Menu("Servers") {
+                    Button("Site Manager...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.siteManager)
+                    }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+
+                    Button("Disconnect") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.disconnect)
+                    }
+                    .keyboardShortcut("d", modifiers: [.command, .shift])
+
+                    // Local panel: Terminal in the current folder; remote panel: ssh into the current remote folder.
+                    Button("Open Terminal") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.openTerminal)
+                    }
+                    .keyboardShortcut("t", modifiers: [.command, .option])
+
+                    Button("Copy to Another Server...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.copyToServer)
+                    }
+                    .keyboardShortcut("x", modifiers: [.command, .shift])
+
+                    Button("Send to Servers...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.sendToServers)
+                    }
+                    .keyboardShortcut("u", modifiers: [.command, .shift])
+
+                    Button("Versions...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.versions)
+                    }
+                    .keyboardShortcut("v", modifiers: [.command, .shift])
+
+                    // ⌘Z stays with text fields; server changes are undone with ⌥⌘Z.
+                    Button("Undo Last Server Change") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.undo)
+                    }
+                    .keyboardShortcut("z", modifiers: [.command, .option])
+
+                    Button("Operation Log...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.operationLog)
+                    }
+
+                    Button("Empty Server Trash...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.emptyTrash)
+                    }
+
+                    Button("Activity Summary...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.activitySummary)
+                    }
                 }
 
-                Button("Empty Server Trash...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.emptyTrash)
+                Menu("Window") {
+                    Button("Refresh") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.refresh)
+                    }
+                    .keyboardShortcut("r", modifiers: [.command])
+
+                    Button("Type a Path...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.editPath)
+                    }
+                    .keyboardShortcut("l", modifiers: [.command])
+
+                    Button("Focus local panel") {
+                        NotificationCenter.default.post(name: .focusCommanderPanel, object: PanelSide.local)
+                    }
+                    .keyboardShortcut("1", modifiers: [.command])
+
+                    Button("Focus remote panel") {
+                        NotificationCenter.default.post(name: .focusCommanderPanel, object: PanelSide.remote)
+                    }
+                    .keyboardShortcut("2", modifiers: [.command])
+
+                    Button("Right Panel: This Mac or Server") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.toggleRightPanel)
+                    }
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
+
+                    Button("Show or Hide the Function Key Bar") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.toggleFunctionBar)
+                    }
                 }
 
-                Divider()
+                Menu("Assistant") {
+                    Button("Command...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.commandBar)
+                    }
+                    .keyboardShortcut("k", modifiers: [.command])
 
-                // Local panel: Terminal in the current folder; remote panel: ssh into the current remote folder.
-                Button("Open Terminal") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.openTerminal)
-                }
-                .keyboardShortcut("t", modifiers: [.command, .option])
+                    Button("Smart Search...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.smartSearch)
+                    }
+                    .keyboardShortcut("f", modifiers: [.command, .shift])
 
-                Button("View in Editor") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.viewFile)
-                }
-                .keyboardShortcut(Self.functionKey(NSF3FunctionKey), modifiers: [])
+                    Button("AI Preview...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.aiPreview)
+                    }
+                    .keyboardShortcut(Self.functionKey(NSF3FunctionKey), modifiers: [.shift])
 
-                // A remote file is uploaded again each time the editor saves it.
-                Button("Edit in Editor") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.editFile)
-                }
-                .keyboardShortcut(Self.functionKey(NSF4FunctionKey), modifiers: [])
+                    Button("What Takes Space on the Server?...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.serverSpace)
+                    }
 
-                Button("Quick View") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.quickView)
-                }
-                .keyboardShortcut("y", modifiers: [.command])
+                    Button("Duplicates and Junk...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.duplicates)
+                    }
 
-                Button("AI Preview...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.aiPreview)
-                }
-                .keyboardShortcut(Self.functionKey(NSF3FunctionKey), modifiers: [.shift])
+                    Button("What Happened Then? (Logs)...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.logWindow)
+                    }
 
-                Divider()
+                    Button("Show Next AI Request Before Sending") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.previewNextAIRequest)
+                    }
 
-                Button("What Takes Space on the Server?...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.serverSpace)
-                }
-
-                Button("Duplicates and Junk...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.duplicates)
-                }
-
-                Button("What Happened Then? (Logs)...") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.logWindow)
-                }
-
-                Divider()
-
-                Button("Show or Hide the Function Key Bar") {
-                    NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.toggleFunctionBar)
+                    Button("AI Request Log...") {
+                        NotificationCenter.default.post(name: .commanderAction, object: CommanderAction.aiRequestLog)
+                    }
                 }
             }
         }
@@ -211,9 +234,12 @@ extension StscpApp {
     }
 }
 
+/// `local` is the left panel, `remote` the right one (a server, or this Mac in "This Mac" mode).
 enum PanelSide: String, Hashable {
     case local
     case remote
+
+    var other: PanelSide { self == .local ? .remote : .local }
 }
 
 enum CommanderAction {
@@ -224,6 +250,8 @@ enum CommanderAction {
     case rename
     case delete
     case newFolder
+    /// Creates an empty file in the active panel's folder (⌥⌘N); never overwrites.
+    case newFile
     case refresh
     /// Opens Terminal in the active panel's folder: locally, or over SSH for the remote panel.
     case openTerminal
@@ -276,6 +304,14 @@ enum CommanderAction {
     /// Opens a commander in a new window tab (⌘T).
     case newTab
     case toggleFunctionBar
+    /// Shows this Mac in the right panel instead of a server, or a server again (⌘⇧L).
+    case toggleRightPanel
+    /// Turns the active panel's path into a text field (⌘L).
+    case editPath
+    /// The AI Request Log window: every request sent to a model, without content.
+    case aiRequestLog
+    /// The next assistant request waits in the Send question, whatever Settings say.
+    case previewNextAIRequest
 }
 
 extension Notification.Name {

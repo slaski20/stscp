@@ -129,7 +129,7 @@ pub fn report(usage: &DiskUsage, exclusions: &AiExclusions, home: Option<&str>, 
     let mut hidden = 0;
     let mut lines = vec![format!("Folder on the server: {}", usage.folder)];
     if let Some(fs) = &usage.filesystem {
-        let percent = if fs.size > 0 { fs.used * 100 / fs.size } else { 0 };
+        let percent = (fs.used * 100).checked_div(fs.size).unwrap_or(0);
         lines.push(format!(
             "Disk {} mounted on {}: {} of {} used ({percent}%), {} free.",
             fs.device, fs.mount, human(fs.used), human(fs.size), human(fs.available)

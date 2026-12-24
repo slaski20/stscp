@@ -18,6 +18,13 @@ struct SiteManagerView: View {
     @State private var password = ""
     @State private var importHosts: ImportRequest?
     @State private var importError: String?
+    @State private var query = ""
+    /// Folders closed in the list, until stscp quits.
+    @State private var collapsed = SiteManagerView.lastCollapsed
+    @MainActor private static var lastCollapsed = Set<String>()
+    @State private var renamingFolder: FolderRename?
+    @State private var folderName = ""
+    @FocusState private var searching: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -46,23 +53,31 @@ struct SiteManagerView: View {
             }
             .padding(12)
         }
-        .frame(width: 640, height: 440)
+        .frame(width: 720, height: 540)
         .onAppear {
-            if let first = store.sites.first {
+            if let first = firstSite("") {
                 selectedID = first.id
                 draft = first
+                searching = true
             } else {
                 placeholder = draft
             }
             loadPassword()
         }
         .onChange(of: draft.id) { _ in loadPassword() }
+        .onChange(of: collapsed) { SiteManagerView.lastCollapsed = $0 }
+        .sheet(item: $renamingFolder) { folder in
+            TextInputDialog(title: "Rename Folder", message: "Leave the name empty to take the sites out of the folder.",
+                            text: $folderName, confirmTitle: "Rename", allowsEmpty: true,
+                            onCancel: { renamingFolder = nil }, onConfirm: { rename(folder.name) })
+        }
         .sheet(item: $importHosts) { request in
             SSHConfigImportView(hosts: request.hosts, saved: store.sites, onImport: { profiles in
                 importHosts = nil
                 for profile in profiles { store.upsert(profile) }
                 if let first = profiles.first {
                     placeholder = nil
+                    query = ""
                     draft = first
                     selectedID = first.id
                 }
@@ -75,8 +90,57 @@ struct SiteManagerView: View {
         }
     }
 
+    private var isSearching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    /// The folders with the sites found by the search. The selected one stays while its name is
+    /// being edited.
+    private var shownGroups: [SiteGroup] {
+        SiteProfile.grouped(store.sites.filter { $0.matches(query) || $0.id == selectedID })
+    }
+
+    /// A closed folder hides its sites, except while searching.
+    private func isOpen(_ folder: String) -> Bool { isSearching || !collapsed.contains(folder) }
+
+    /// The sites in the list, from top to bottom.
+    private var shownSites: [SiteProfile] {
+        shownGroups.filter { isOpen($0.folder) }.flatMap(\.sites)
+    }
+
+    /// The first site of the list that matches, one in an open folder if possible.
+    private func firstSite(_ query: String) -> SiteProfile? {
+        let sites = SiteProfile.grouped(store.sites.filter { $0.matches(query) }).flatMap(\.sites)
+        return sites.first { !collapsed.contains($0.folderName) } ?? sites.first
+    }
+
+    private var folders: [String] { SiteProfile.grouped(store.sites).map(\.folder).filter { !$0.isEmpty } }
+
+    private func rename(_ folder: String) {
+        renamingFolder = nil
+        store.renameFolder(folder, to: folderName)
+        if let site = store.sites.first(where: { $0.id == draft.id }) { draft.folder = site.folder }
+    }
+
+    /// After a change of the search: keeps the site in the form when it matches, otherwise takes
+    /// the first match, or none.
+    private func selectMatch() {
+        let current = store.sites.first { $0.id == draft.id && $0.matches(query) }
+        selectedID = (current ?? firstSite(query))?.id
+    }
+
+    private func moveSelection(_ delta: Int) {
+        let sites = shownSites
+        guard let current = sites.firstIndex(where: { $0.id == selectedID }) else {
+            // The selected site is hidden in a closed folder.
+            if let first = sites.first { selectedID = first.id }
+            return
+        }
+        selectedID = sites[max(0, min(sites.count - 1, current + delta))].id
+    }
+
     private var canConnect: Bool {
-        draft.isValid && (draft.authMethod == .key || !password.isEmpty)
+        // Nothing is selected when the search matches nothing: the form then shows a site that is
+        // not in the list. Without saved sites the form is the blank one.
+        (selectedID != nil || store.sites.isEmpty) && draft.isValid && (draft.authMethod == .key || !password.isEmpty)
     }
 
     private func loadPassword() {
@@ -85,27 +149,71 @@ struct SiteManagerView: View {
 
     private var sidebar: some View {
         VStack(spacing: 0) {
-            List(store.sites, selection: $selectedID) { site in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(site.name)
-                    Text(site.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Search sites", text: $query)
+                    .textFieldStyle(.plain)
+                    .focused($searching)
+                    .help("Name, folder, user, host or jump host. Return connects, ↑ and ↓ move through the list.")
+                    .onChange(of: query) { _ in selectMatch() }
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Clear search")
                 }
-                .tag(site.id)
             }
-            .listStyle(.sidebar)
-            .onChange(of: selectedID) { id in
-                if let id, let site = store.sites.first(where: { $0.id == id }) {
-                    draft = site
+            .padding(8)
+            .background {
+                // Only while the search field has the focus: the list handles arrows itself.
+                if searching {
+                    ArrowKeyMonitor(whileTyping: true) { delta, _ in moveSelection(delta) }
+                }
+            }
+            Divider()
+
+            ScrollViewReader { proxy in
+                List(selection: $selectedID) {
+                    ForEach(shownGroups) { group in
+                        if !group.folder.isEmpty { folderRow(group) }
+                        if isOpen(group.folder) {
+                            ForEach(group.sites) { site in
+                                siteRow(site)
+                                    .padding(.leading, group.folder.isEmpty ? 0 : 18)
+                                    .tag(site.id)
+                            }
+                        }
+                    }
+                }
+                .listStyle(.sidebar)
+                .overlay {
+                    if shownGroups.isEmpty {
+                        Text("No sites found")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .onChange(of: selectedID) { id in
+                    if let id, let site = store.sites.first(where: { $0.id == id }) {
+                        draft = site
+                        proxy.scrollTo(id)
+                    }
                 }
             }
 
             Divider()
             HStack(spacing: 4) {
                 Button {
-                    let new = SiteProfile()
+                    var new = SiteProfile()
+                    // Next to the selected site.
+                    if selectedID != nil { new.folder = draft.folder }
+                    collapsed.remove(new.folderName)
                     store.upsert(new)
+                    query = ""
                     selectedID = new.id
                     draft = new
                 } label: {
@@ -118,9 +226,13 @@ struct SiteManagerView: View {
                     guard let id = selectedID, let site = store.sites.first(where: { $0.id == id }) else { return }
                     store.delete(site)
                     SessionPasswords.shared.remove(for: site.id)
-                    selectedID = store.sites.first?.id
-                    if let first = store.sites.first {
-                        draft = first
+                    LastFolders().remove(site.id)
+                    let match = firstSite(query)
+                    if match == nil { query = "" }
+                    let next = match ?? firstSite("")
+                    selectedID = next?.id
+                    if let next {
+                        draft = next
                     } else {
                         // Without this the autosave below would immediately recreate a "New Site".
                         let blank = SiteProfile()
@@ -146,13 +258,85 @@ struct SiteManagerView: View {
             }
             .padding(8)
         }
-        .frame(width: 200)
+        .frame(width: 230)
+    }
+
+    /// A click opens or closes the folder; the row itself cannot be selected.
+    private func folderRow(_ group: SiteGroup) -> some View {
+        Button {
+            if collapsed.remove(group.folder) == nil { collapsed.insert(group.folder) }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .rotationEffect(.degrees(isOpen(group.folder) ? 90 : 0))
+                Image(systemName: "folder")
+                Text(group.folder)
+                    .fontWeight(.semibold)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("\(group.sites.count)")
+                    .monospacedDigit()
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button("Rename Folder…") {
+                folderName = group.folder
+                renamingFolder = FolderRename(name: group.folder)
+            }
+        }
+        .help("Click to open or close, right-click to rename")
+    }
+
+    private func siteRow(_ site: SiteProfile) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "server.rack")
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(site.name)
+                    .lineLimit(1)
+                Text(site.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    /// The folder field, with a menu of the folders in use.
+    private var folderField: some View {
+        LabeledContent("Folder") {
+            HStack(spacing: 4) {
+                TextField("Folder", text: $draft.folder, prompt: Text("Optional: group sites, e.g. Work"))
+                    .labelsHidden()
+                Menu {
+                    if folders.isEmpty { Text("No folders yet. Type a name to make one.") }
+                    ForEach(folders, id: \.self) { folder in
+                        Button { draft.folder = folder } label: { Label(folder, systemImage: "folder") }
+                    }
+                    if !folders.isEmpty {
+                        Divider()
+                        Button("No Folder") { draft.folder = "" }
+                    }
+                } label: {
+                    Image(systemName: "folder")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Choose one of your folders")
+            }
+        }
     }
 
     private var detail: some View {
         Form {
             Section("Site") {
                 TextField("Name", text: $draft.name)
+                folderField
                 TextField("Host", text: $draft.host)
                 TextField("Port", value: $draft.port, formatter: NumberFormatter())
                 TextField("Username", text: $draft.username)
@@ -184,8 +368,29 @@ struct SiteManagerView: View {
                 }
             }
 
-            Section("Remote Path") {
+            Section("Folders to Open") {
                 TextField("Initial directory (. for home)", text: $draft.remotePath)
+                Toggle("Reopen the folders used last time", isOn: $draft.reopenFolders)
+                Text("Connecting shows both panels where you left them on this site. The initial directory is used the "
+                    + "first time, and when the last folder is gone.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Toggle("Strict host key checking", isOn: $draft.strictHostKey)
+                Picker("Assistant (AI)", selection: $draft.aiPolicy) {
+                    ForEach(AIPolicy.allCases) { Text($0.label).tag($0) }
+                }
+            } header: {
+                Text("Security")
+            } footer: {
+                Text("stscp shows the fingerprint of a new server key and asks before trusting it; with strict checking, "
+                    + "ssh also refuses to connect whenever the key is not already in known_hosts. The assistant setting "
+                    + "says which model may get data from this server (paths, listings, file samples, logs); for "
+                    + "production servers choose a local model or turn it off.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -193,7 +398,11 @@ struct SiteManagerView: View {
             guard newValue != placeholder else { return }
             placeholder = nil
             store.upsert(newValue)
-            if selectedID != newValue.id { selectedID = newValue.id }
+            if selectedID != newValue.id {
+                // Edited while a search without matches hid it: show it again.
+                query = ""
+                selectedID = newValue.id
+            }
         }
     }
 
@@ -223,6 +432,11 @@ struct SiteManagerView: View {
             draft.identityFile = url.path
         }
     }
+}
+
+private struct FolderRename: Identifiable {
+    let name: String
+    var id: String { name }
 }
 
 private struct ImportRequest: Identifiable {

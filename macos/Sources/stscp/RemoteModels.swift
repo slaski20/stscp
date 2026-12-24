@@ -1,6 +1,7 @@
 // Copyright 2026 slaski20
 // SPDX-License-Identifier: Apache-2.0
 
+import AppKit
 import Foundation
 
 enum RemotePath {
@@ -125,6 +126,12 @@ final class RemotePanelModel: ObservableObject {
     /// Changes made on this site, newest last; Undo reverses the newest.
     @Published private(set) var journal = OperationJournal()
     @Published private(set) var isUndoing = false
+    /// For the status line: free bytes in `currentPath` and the round trip of that check.
+    @Published private(set) var freeSpace: Int64?
+    @Published private(set) var roundTripMs: Int?
+
+    /// Site and the remote folder it showed last; opened on connecting when it still exists.
+    var lastFolder: (site: SiteProfile.ID, path: String)?
 
     private(set) var session: SSHSession
     private let makeSession: () -> SSHSession
@@ -264,7 +271,12 @@ final class RemotePanelModel: ObservableObject {
             let home = try await newSession.remoteHomeDirectory()
             guard connectionID == requestID else { return }
             let requested = profile.remotePath.trimmingCharacters(in: .whitespaces)
-            let startPath = RemotePath.resolve(requested.isEmpty ? "." : requested, relativeTo: home)
+            var startPath = RemotePath.resolve(requested.isEmpty ? "." : requested, relativeTo: home)
+            if let lastFolder, lastFolder.site == profile.id {
+                let kinds = try? await newSession.itemKinds([lastFolder.path])
+                guard connectionID == requestID else { return }
+                if kinds == [.directory] { startPath = lastFolder.path }
+            }
             self.home = home
             // The log survives reconnecting to the same site, not switching to another one.
             journal.bind(to: profile.id.uuidString)
@@ -277,8 +289,38 @@ final class RemotePanelModel: ObservableObject {
             }
             await newSession.disconnect()
             guard connectionID == requestID else { return }
+            if case SSHError.hostKeyUnknown(let pending) = error {
+                // Nothing was sent to the server yet; the user compares the fingerprint first.
+                guard Self.confirmHostKey(pending) else {
+                    connectionState = .failed("Not connected: the host key of \(pending.site) was not trusted.")
+                    return
+                }
+                do {
+                    try HostKeys.trust(pending)
+                } catch {
+                    connectionState = .failed("Cannot save the host key: \(error.localizedDescription)")
+                    return
+                }
+                await connect(to: profile, password: password)
+                return
+            }
             connectionState = .failed(error.localizedDescription)
         }
+    }
+
+    /// Asks whether to trust a server key seen for the first time (replaceable in tests).
+    static var confirmHostKey: @MainActor (PendingHostKey) -> Bool = { pending in
+        let alert = NSAlert()
+        alert.messageText = "Trust This Server's Key?"
+        alert.informativeText = "This is the first connection to \(pending.site). Its host key fingerprint is:\n\n"
+            + pending.fingerprints.joined(separator: "\n")
+            + "\n\nCompare it with the fingerprint from the server's administrator (on the server: "
+            + "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub). Only trust it if they match; the key is then saved to "
+            + "\(pending.knownHosts.path) and checked on every connection."
+        alert.addButton(withTitle: "Trust and Connect")
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\u{1b}"
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     func disconnect() async {
@@ -299,6 +341,22 @@ final class RemotePanelModel: ObservableObject {
     }
 
     /// Returns `false` only when this listing failed; superseded listings count as success.
+    /// Measures free space in the current folder (one `df` over the connection); the time it
+    /// takes is shown as the connection's round trip.
+    func refreshStatus() async {
+        guard isConnected else {
+            freeSpace = nil
+            roundTripMs = nil
+            return
+        }
+        let session = self.session
+        let path = currentPath
+        freeSpace = nil
+        guard let answer = try? await session.freeSpace(path), session === self.session, path == currentPath else { return }
+        freeSpace = answer.free
+        roundTripMs = answer.milliseconds
+    }
+
     @discardableResult
     func reload() async -> Bool {
         guard isConnected else { return false }
@@ -387,6 +445,21 @@ final class RemotePanelModel: ObservableObject {
             let existed = try await session.itemKinds([path]).first != .missing
             try await session.makeDirectory(path)
             if !existed { record(site: site, "New folder \(trimmed)", [.createFolder(path)]) }
+            await reload()
+        } catch {
+            self.error = RemoteOperationError(message: error.localizedDescription)
+        }
+    }
+
+    /// Creates an empty file in the current folder; an existing name is refused, never overwritten.
+    func createFile(named name: String) async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isConnected, validEntryName(trimmed) else { return }
+        let site = journal.site
+        let path = RemotePath.join(currentPath, trimmed)
+        do {
+            try await session.createFile(path)
+            record(site: site, "New file \(trimmed)", [.createFile(path)])
             await reload()
         } catch {
             self.error = RemoteOperationError(message: error.localizedDescription)

@@ -27,6 +27,8 @@ struct OperationJournal {
         case trash([TrashedItem])
         case rename(from: String, to: String)
         case createFolder(String)
+        /// A new empty file; Undo moves it to the server trash (it may have been edited since).
+        case createFile(String)
         case changeMode([ModeChange])
         /// A file on the server was replaced (upload, edit, restore); its previous content was saved
         /// as `version` (see `FileVersions`). Undo puts that version back, saving the current content first.
@@ -47,6 +49,7 @@ struct OperationJournal {
                 case .trash(let items): return items.map { "\($0.original) → server trash" }
                 case .rename(let from, let to): return ["\(from) → \((to as NSString).lastPathComponent)"]
                 case .createFolder(let path): return ["New folder \(path)"]
+                case .createFile(let path): return ["New file \(path)"]
                 case .changeMode(let changes):
                     return changes.map {
                         "\($0.path): \(FilePermissions.octal($0.from)) → \(FilePermissions.octal($0.to))"
@@ -163,6 +166,16 @@ struct OperationJournal {
             case .createFolder(let path):
                 do {
                     try await session.removeEmptyDirectory(path)
+                } catch {
+                    errors.append(error.localizedDescription)
+                    remaining.append(operation)
+                }
+            case .createFile(let path):
+                do {
+                    if case .failed(let reason) = try await session.moveToTrash([path]).first {
+                        errors.append(reason)
+                        remaining.append(operation)
+                    }
                 } catch {
                     errors.append(error.localizedDescription)
                     remaining.append(operation)

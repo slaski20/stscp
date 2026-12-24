@@ -109,5 +109,10 @@ struct MultiServerAndVersionsTests {
         #expect(CommandPalette.filter("deploy").first?.action == .sendToServers)
         #expect(CommandPalette.filter("chmod").first?.action == .changePermissions)
         #expect(CommandPalette.filter("zzzz").isEmpty)
+        // A group narrows the list; the groups together have every command, each group in one block.
+        #expect(CommandPalette.filter("rename", category: .files).count == 2)
+        #expect(CommandPalette.filter("rename", category: .assistant).isEmpty)
+        let grouped = CommandPalette.Category.allCases.flatMap { CommandPalette.filter("", category: $0) }
+        #expect(grouped.map(\.title) == CommandPalette.commands.map(\.title))
     }
 }

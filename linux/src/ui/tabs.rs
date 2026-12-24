@@ -15,7 +15,10 @@ use gtk::{gio, glib};
 use crate::settings::Settings;
 use crate::site::SiteStore;
 use crate::ssh::SshSession;
+use crate::transfer_store::TransferStore;
 use crate::ui::window::{CommanderWindow, ACTIONS};
+
+type TabAction = fn(&Rc<MainWindow>);
 
 pub struct MainWindow {
     pub window: gtk::ApplicationWindow,
@@ -23,10 +26,16 @@ pub struct MainWindow {
     tabs: RefCell<Vec<Rc<CommanderWindow>>>,
     settings: Rc<Settings>,
     sites: Rc<RefCell<SiteStore>>,
+    transfers: Rc<TransferStore>,
 }
 
 impl MainWindow {
-    pub fn new(app: &gtk::Application, settings: Rc<Settings>, sites: Rc<RefCell<SiteStore>>) -> Rc<Self> {
+    pub fn new(
+        app: &gtk::Application,
+        settings: Rc<Settings>,
+        sites: Rc<RefCell<SiteStore>>,
+        transfers: Rc<TransferStore>,
+    ) -> Rc<Self> {
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title("stscp")
@@ -38,7 +47,7 @@ impl MainWindow {
         notebook.set_scrollable(true);
         notebook.set_show_border(false);
         window.set_child(Some(&notebook));
-        let main = Rc::new(Self { window, notebook, tabs: RefCell::new(Vec::new()), settings, sites });
+        let main = Rc::new(Self { window, notebook, tabs: RefCell::new(Vec::new()), settings, sites, transfers });
         main.install_actions();
         {
             let weak = Rc::downgrade(&main);
@@ -65,6 +74,12 @@ impl MainWindow {
                 glib::Propagation::Proceed
             });
         }
+        // The window owns its MainWindow: actions and signals hold only weak references, and the
+        // callers drop the returned Rc. The cycle ends when the window is destroyed.
+        {
+            let keep = RefCell::new(Some(main.clone()));
+            main.window.connect_destroy(move |_| drop(keep.borrow_mut().take()));
+        }
         main.add_tab();
         main.window.present();
         main
@@ -86,7 +101,7 @@ impl MainWindow {
     }
 
     pub fn add_tab(self: &Rc<Self>) {
-        let tab = CommanderWindow::new(&self.window, self.settings.clone(), self.sites.clone());
+        let tab = CommanderWindow::new(&self.window, self.settings.clone(), self.sites.clone(), self.transfers.clone());
         tab.set_host(Rc::downgrade(self));
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         header.append(&tab.title_label);
@@ -153,7 +168,7 @@ impl MainWindow {
             });
             self.window.add_action(&simple);
         }
-        let tab_actions: [(&str, fn(&Rc<MainWindow>)); 4] = [
+        let tab_actions: [(&str, TabAction); 4] = [
             ("new-tab", |m| m.add_tab()),
             ("close-tab", |m| {
                 if let Some(tab) = m.current() {

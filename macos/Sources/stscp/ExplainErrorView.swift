@@ -13,7 +13,7 @@ struct ExplainErrorView: View {
     @State private var failure: String?
     @State private var isAsking = false
     @State private var askTask: Task<Void, Never>?
-    private let client = try? AssistantSettings.currentModel()
+    private var client: (any LanguageModel)? { try? AssistantSettings.model(for: .explain, policy: report.policy) }
 
     private var builtin: ErrorHelp.Explanation? {
         ErrorHelp.explain(report.message, host: report.host)
@@ -51,7 +51,7 @@ struct ExplainErrorView: View {
                         if let answer { paragraph(answer) }
                         if let failure {
                             Text(failure)
-                                .foregroundStyle(.red)
+                                .foregroundStyle(Color.errorText)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         caption("Sends this message and the site's address to \(client.destination); never passwords or keys.")

@@ -112,6 +112,52 @@ pub fn message(parent: &impl IsA<gtk::Window>, title: &str, text: &str) {
     choose(parent, title, text, &[("OK", ButtonStyle::Suggested)], |_| {});
 }
 
+/// Asks for a password; an empty one cannot be confirmed.
+pub fn password_input(
+    parent: &impl IsA<gtk::Window>,
+    title: &str,
+    message: &str,
+    confirm: &str,
+    on_confirm: impl Fn(String) + 'static,
+) {
+    let window = dialog_window(parent, title);
+    let content = body(title, message);
+    let entry = gtk::PasswordEntry::new();
+    entry.set_show_peek_icon(true);
+    entry.set_activates_default(true);
+    content.append(&entry);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_halign(gtk::Align::End);
+    row.set_margin_top(8);
+    let cancel = gtk::Button::with_label("Cancel");
+    let ok = gtk::Button::with_label(confirm);
+    ok.add_css_class("suggested-action");
+    ok.set_sensitive(false);
+    row.append(&cancel);
+    row.append(&ok);
+    content.append(&row);
+    window.set_child(Some(&content));
+    window.set_default_widget(Some(&ok));
+    {
+        let ok = ok.clone();
+        entry.connect_changed(move |entry| ok.set_sensitive(!entry.text().is_empty()));
+    }
+    {
+        let window = window.clone();
+        cancel.connect_clicked(move |_| window.close());
+    }
+    {
+        let (window, entry) = (window.clone(), entry.clone());
+        ok.connect_clicked(move |_| {
+            let password = entry.text().to_string();
+            window.close();
+            on_confirm(password);
+        });
+    }
+    window.present();
+    entry.grab_focus();
+}
+
 /// A single-line text prompt, e.g. for Rename and New Folder.
 pub fn text_input(
     parent: &impl IsA<gtk::Window>,

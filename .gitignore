@@ -19,6 +19,7 @@ local.md
 **/scripts/*
 !macos/scripts/build-app.sh
 !macos/scripts/build-dmg.sh
+!macos/scripts/build-macos.sh
 !linux/scripts/build-app.sh
 !linux/scripts/build-deb.sh
 !linux/scripts/lib/

@@ -28,7 +28,7 @@ final class CommandBarModel: ObservableObject {
 
     init(context: CommandAgent.Context, session: SSHSession?) {
         do {
-            languageModel = try AssistantSettings.currentModel()
+            languageModel = try AssistantSettings.model(for: .commandBar, session: session)
             setupHint = ""
         } catch {
             languageModel = nil
@@ -90,12 +90,15 @@ final class CommandBarModel: ObservableObject {
     private func show(_ plan: CommandAgent.Plan) {
         summary = plan.summary
         items = plan.items
-        checked = Set(plan.items.filter { $0.problem == nil }.map(\.id))
+        // Items outside the request's folders start unchecked: the user opts in.
+        checked = Set(plan.items.filter { $0.problem == nil && $0.warning == nil }.map(\.id))
         hasPlan = true
         let problems = plan.items.filter { $0.problem != nil }.count
-        status = problems == 0
-            ? "Check the plan, then press Run."
-            : "Check the plan, then press Run. \(problems) action(s) cannot run and are unchecked."
+        let warnings = plan.items.filter { $0.problem == nil && $0.warning != nil }.count
+        var text = "Check the plan, then press Run."
+        if problems > 0 { text += " \(problems) action(s) cannot run and are unchecked." }
+        if warnings > 0 { text += " \(warnings) action(s) go beyond your request and are unchecked." }
+        status = text
     }
 
     func cancel() {
@@ -174,7 +177,7 @@ struct CommandBarView: View {
             HStack(spacing: 8) {
                 if model.isRunning { ProgressView().controlSize(.small) }
                 Text(model.status)
-                    .foregroundStyle(model.statusIsError ? Color.red : Color.primary)
+                    .foregroundStyle(model.statusIsError ? Color.errorText : Color.primary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
@@ -246,7 +249,7 @@ private struct PlanItemRow: View {
                 .labelsHidden()
                 .disabled(item.problem != nil)
             Image(systemName: icon)
-                .foregroundStyle(item.kind.isDelete ? Color.red : Color.accentColor)
+                .foregroundStyle(item.kind.isDelete ? Color.errorText : Color.accentColor)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
@@ -257,7 +260,11 @@ private struct PlanItemRow: View {
                 if let problem = item.problem {
                     Text(problem)
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(Color.errorText)
+                } else if let warning = item.warning {
+                    Text("⚠ \(warning)")
+                        .font(.caption)
+                        .foregroundStyle(Color.warningText)
                 }
             }
             .fixedSize(horizontal: false, vertical: true)

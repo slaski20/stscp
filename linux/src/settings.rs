@@ -44,6 +44,12 @@ pub struct Preferences {
     pub show_function_bar: bool,
     /// Text next to the toolbar icons.
     pub toolbar_labels: bool,
+    /// Show every request to the model and wait for Send (see `llm::Guarded`).
+    pub ask_before_ai_requests: bool,
+    /// Tokens (in + out) the assistant may use per day; 0 = no limit.
+    pub daily_token_limit: u64,
+    /// Let requests go to an Ollama server on another computer over plain `http://`.
+    pub allow_insecure_ollama: bool,
 }
 
 pub const DEFAULT_OLLAMA_URL: &str = "http://localhost:11434";
@@ -73,6 +79,9 @@ impl Default for Preferences {
             verify_transfers: true,
             show_function_bar: false,
             toolbar_labels: false,
+            ask_before_ai_requests: false,
+            daily_token_limit: 0,
+            allow_insecure_ollama: false,
         }
     }
 }

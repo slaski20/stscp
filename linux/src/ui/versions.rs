@@ -59,9 +59,13 @@ pub fn show(parent: &impl IsA<gtk::Window>, session: Arc<SshSession>, path: Stri
     let list_scroll = gtk::ScrolledWindow::builder().child(&list).min_content_width(240).vexpand(true).build();
     let buffer = gtk::TextBuffer::new(None);
     let table = buffer.tag_table();
-    let added = gtk::TextTag::builder().name("added").foreground("#26a269").build();
-    let removed = gtk::TextTag::builder().name("removed").foreground("#c01c28").build();
-    let skipped = gtk::TextTag::builder().name("skipped").foreground("#77767b").style(gtk::pango::Style::Italic).build();
+    let added = gtk::TextTag::builder().name("added").foreground(crate::ui::themed("#1a7f37", "#57e389")).build();
+    let removed = gtk::TextTag::builder().name("removed").foreground(crate::ui::themed("#b21a26", "#ff7b72")).build();
+    let skipped = gtk::TextTag::builder()
+        .name("skipped")
+        .foreground(crate::ui::themed("#5e5c64", "#9a9996"))
+        .style(gtk::pango::Style::Italic)
+        .build();
     table.add(&added);
     table.add(&removed);
     table.add(&skipped);

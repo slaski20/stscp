@@ -113,7 +113,13 @@ pub fn hex(data: &[u8]) -> String {
 
 /// Lowercase hex SHA-256 of a local file, read in 1 MiB pieces. Blocking.
 pub fn file(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
+    prefix(path, u64::MAX)
+}
+
+/// SHA-256 of the first `count` bytes of a local file. Blocking; stops when the transfer it
+/// belongs to is cancelled.
+pub fn prefix(path: &Path, count: u64) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?.take(count);
     let mut hasher = Sha256::default();
     let mut buffer = vec![0u8; 1 << 20];
     loop {
@@ -122,6 +128,9 @@ pub fn file(path: &Path) -> std::io::Result<String> {
             return Ok(hasher.finish());
         }
         hasher.update(&buffer[..read]);
+        if crate::process::cancelled() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Cancelled."));
+        }
     }
 }
 
