@@ -91,11 +91,19 @@ enum FilePermissions {
     }
 
     /// Takes `mode path` pairs and prints one line per pair: `o` changed, `m` the item is
-    /// gone, `f` failed (the reason goes to stderr). `chmod --` ends the options before the
-    /// mode, so paths starting with `-` are safe with GNU and BSD chmod alike.
+    /// gone, `f` failed (the reason goes to stderr), `n <mode>` chmod reported success but the
+    /// item still has `<mode>` (file systems without Unix permissions, such as SMB shares, NTFS
+    /// or FAT, accept chmod and ignore it). `chmod --` ends the options before the mode, so
+    /// paths starting with `-` are safe with GNU and BSD chmod alike; GNU/BusyBox `stat -c` or
+    /// BSD `stat -f` reads the mode back, and the check is skipped when neither works.
     static let chmodScript = #"""
         while [ "$#" -ge 2 ]; do
-          if err=$(chmod -- "$1" "$2" 2>&1); then echo o
+          if err=$(chmod -- "$1" "$2" 2>&1); then
+            now=$(stat -c %a -- "$2" 2>/dev/null || stat -f %Lp -- "$2" 2>/dev/null)
+            case "$now" in
+              ''|*[!0-7]*) echo o ;;
+              *) if [ "$((0$now))" -eq "$(($1))" ]; then echo o; else echo "n $now"; fi ;;
+            esac
           elif [ ! -e "$2" ] && [ ! -L "$2" ]; then echo m
           else echo f; printf '%s\n' "$err" >&2
           fi
@@ -103,6 +111,13 @@ enum FilePermissions {
         done
         exit 0
         """#
+
+    /// The reason shown when the server accepted chmod but the item kept `now` (octal digits).
+    static func notKeptMessage(_ now: String) -> String {
+        "The server accepted the change, but the permissions are still \(now): this file system does not "
+            + "keep Unix permissions (for example a Windows/SMB share, NTFS or FAT disk); its mount or share "
+            + "settings decide them."
+    }
 
     /// The dialog's text about the items, e.g. “Permissions of notes.txt.”
     static func message(names: [String], skippedLinks: Int) -> String {

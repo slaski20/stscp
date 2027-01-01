@@ -4,7 +4,8 @@
 //! The Compare & Sync window (Ctrl+Shift+C; port of `FolderSyncView.swift`): lists the local and
 //! the remote folder of the panels, shows what is missing, newer or different, and what the chosen
 //! direction would do with each item. Synchronize asks once more, then hands the plan to the
-//! window, which queues the transfers and sends deletes to the trash.
+//! window, which queues the transfers and sends deletes to the trash. With "This Computer" in the
+//! right panel both folders are local: "upload" then means left → right.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -24,11 +25,30 @@ use crate::ui::explain::wrapped_label;
 /// At most this many rows are listed; the plan always covers all of them.
 const SHOWN_ROWS: usize = 1500;
 
+/// The other side of Compare & Sync: a server folder, or a second local folder.
+#[derive(Clone)]
+pub enum SyncTarget {
+    Server(Arc<SshSession>, String),
+    Local(PathBuf),
+}
+
+impl SyncTarget {
+    fn label(&self) -> String {
+        match self {
+            Self::Server(_, path) => path.clone(),
+            Self::Local(path) => path.display().to_string(),
+        }
+    }
+
+    fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+}
+
 /// An approved synchronization.
 pub struct SyncRun {
     pub local_root: PathBuf,
-    pub remote_root: String,
-    pub session: Arc<SshSession>,
+    pub target: SyncTarget,
     pub plan: Plan,
     /// Names skipped inside transferred folders too.
     pub exclude: Vec<String>,
@@ -37,8 +57,7 @@ pub struct SyncRun {
 struct State {
     window: gtk::Window,
     local_root: PathBuf,
-    remote_root: String,
-    session: Arc<SshSession>,
+    target: SyncTarget,
     exclude: gtk::Entry,
     direction: gtk::DropDown,
     delete_extra: gtk::CheckButton,
@@ -93,14 +112,17 @@ impl State {
         self.sync.set_sensitive(false);
         self.complete.set(false);
         let exclude = folder_sync::parse_exclude(&self.exclude.text());
-        let (local_root, remote_root, session) = (self.local_root.clone(), self.remote_root.clone(), self.session.clone());
+        let (local_root, target) = (self.local_root.clone(), self.target.clone());
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let result = blocking(move || {
                 let local = folder_sync::list_local(&local_root, &exclude, folder_sync::LIST_LIMIT)?;
-                let remote = session
-                    .list_tree(&remote_root, &exclude, folder_sync::LIST_LIMIT)
-                    .map_err(|e| e.to_string())?;
+                let remote = match &target {
+                    SyncTarget::Server(session, path) => {
+                        session.list_tree(path, &exclude, folder_sync::LIST_LIMIT).map_err(|e| e.to_string())?
+                    }
+                    SyncTarget::Local(path) => folder_sync::list_local(path, &exclude, folder_sync::LIST_LIMIT)?,
+                };
                 Ok::<_, String>((local, remote))
             })
             .await;
@@ -144,8 +166,9 @@ impl State {
             .map(|r| (r, r.action(direction, delete_extra)))
             .filter(|(_, a)| show_all || !matches!(a, Action::None | Action::WithFolder(_)))
             .collect();
+        let local_pair = self.target.is_local();
         for (row, action) in visible.iter().take(SHOWN_ROWS) {
-            self.list.append(&row_widget(row, action));
+            self.list.append(&row_widget(row, action, local_pair));
         }
         if visible.len() > SHOWN_ROWS {
             let more = gtk::Label::new(Some(&format!("…and {} more items (all are part of the plan)", visible.len() - SHOWN_ROWS)));
@@ -168,13 +191,13 @@ impl State {
             differing,
             if differing == 1 { "s" } else { "" }
         )];
-        summary.extend(plan.summary());
+        summary.extend(plan.summary_for(local_pair));
         self.summary.set_text(&summary.join("\n"));
         self.sync.set_sensitive(self.complete.get() && !plan.is_empty());
     }
 }
 
-fn row_widget(row: &Row, action: &Action) -> gtk::Widget {
+fn row_widget(row: &Row, action: &Action, local_pair: bool) -> gtk::Widget {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     line.set_margin_top(3);
     line.set_margin_bottom(3);
@@ -189,8 +212,9 @@ fn row_widget(row: &Row, action: &Action) -> gtk::Widget {
     let path = gtk::Label::new(Some(&name));
     path.set_xalign(0.0);
     path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    let (here, there) = if local_pair { ("left", "right") } else { ("here", "server") };
     let details = gtk::Label::new(Some(&format!(
-        "{} · here: {} · server: {}",
+        "{} · {here}: {} · {there}: {}",
         row.status.label(),
         side_text(row.local.as_ref()),
         side_text(row.remote.as_ref())
@@ -201,7 +225,7 @@ fn row_widget(row: &Row, action: &Action) -> gtk::Widget {
     details.set_ellipsize(gtk::pango::EllipsizeMode::End);
     text.append(&path);
     text.append(&details);
-    let what = gtk::Label::new(Some(&action.describe()));
+    let what = gtk::Label::new(Some(&action.describe_for(local_pair)));
     what.set_xalign(1.0);
     what.add_css_class("caption");
     if matches!(action, Action::None | Action::WithFolder(_)) {
@@ -216,17 +240,21 @@ fn row_widget(row: &Row, action: &Action) -> gtk::Widget {
 pub fn show(
     parent: &impl IsA<gtk::Window>,
     local_root: PathBuf,
-    remote_root: String,
-    session: Arc<SshSession>,
+    target: SyncTarget,
     on_run: impl Fn(SyncRun) + 'static,
 ) {
+    let local_pair = target.is_local();
     let (window, content) = assistant_window(parent, "Compare & Sync Folders", 860, 640);
     let title = gtk::Label::new(Some("Compare & Sync Folders"));
     title.add_css_class("title-3");
     title.set_xalign(0.0);
     content.append(&title);
     content.append(&wrapped_label(
-        &format!("This computer: `{}`\nServer: `{}`", local_root.display(), remote_root),
+        &if local_pair {
+            format!("Left: `{}`\nRight: `{}`", local_root.display(), target.label())
+        } else {
+            format!("This computer: `{}`\nServer: `{}`", local_root.display(), target.label())
+        },
         &[],
     ));
 
@@ -243,15 +271,17 @@ pub fn show(
     content.append(&options);
 
     let choices = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    let direction = gtk::DropDown::from_strings(&[
-        "Upload: this computer → server",
-        "Download: server → this computer",
-        "Both ways: the newer file wins",
-    ]);
+    let direction = gtk::DropDown::from_strings(&if local_pair {
+        ["Left → right", "Right → left", "Both ways: the newer file wins"]
+    } else {
+        ["Upload: this computer → server", "Download: server → this computer", "Both ways: the newer file wins"]
+    });
     let delete_extra = gtk::CheckButton::with_label("Also delete what the source does not have");
-    delete_extra.set_tooltip_text(Some(
-        "Server items go to the server trash (Undo brings them back); local items go to the Trash.",
-    ));
+    delete_extra.set_tooltip_text(Some(if local_pair {
+        "Deleted items go to the Trash."
+    } else {
+        "Server items go to the server trash (Undo brings them back); local items go to the Trash."
+    }));
     let show_all = gtk::CheckButton::with_label("Show identical items");
     choices.append(&direction);
     choices.append(&delete_extra);
@@ -291,8 +321,7 @@ pub fn show(
     let state = Rc::new(State {
         window: window.clone(),
         local_root,
-        remote_root,
-        session,
+        target,
         exclude,
         direction,
         delete_extra,
@@ -346,7 +375,7 @@ pub fn show(
             if plan.is_empty() || !state.complete.get() {
                 return;
             }
-            let mut lines = plan.summary();
+            let mut lines = plan.summary_for(state.target.is_local());
             if plan.replaced > 0 {
                 lines.push("Replaced files cannot be brought back with Undo.".into());
             }
@@ -360,8 +389,7 @@ pub fn show(
                     let (Some(state), Some(_)) = (weak.upgrade(), choice) else { return };
                     let run = SyncRun {
                         local_root: state.local_root.clone(),
-                        remote_root: state.remote_root.clone(),
-                        session: state.session.clone(),
+                        target: state.target.clone(),
                         plan: state.plan(),
                         exclude: folder_sync::parse_exclude(&state.exclude.text()),
                     };

@@ -316,4 +316,19 @@ struct StageTwoPreviewTests {
             try BatchRename.checkSuggestions(["names": [["item": 1, "new_name": "a/b"]]], paths: paths)
         }
     }
+
+    @Test func siteSearchFindsNameAddressAndJumpHost() {
+        var site = SiteProfile()
+        site.name = "Sklep Łódź"
+        site.host = "web1.example.com"
+        site.port = 2222
+        site.username = "deploy"
+        site.proxyJump = "admin@bastion.example.com"
+        for query in ["", "  ", "sklep", "łÓDŹ", "WEB1", "deploy@web1", ":2222", "bastion", "example skl"] {
+            #expect(site.matches(query), "\(query)")
+        }
+        for query in ["web2", "sklep web2"] {
+            #expect(!site.matches(query), "\(query)")
+        }
+    }
 }

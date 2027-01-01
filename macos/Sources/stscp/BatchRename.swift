@@ -188,8 +188,8 @@ enum BatchRename {
     /// the caller). Only names are sent.
     static func suggest(_ model: any LanguageModel, request: String, paths: [String],
                         language: String) async throws -> ToolAnswer<[String: String]> {
-        let list = paths.enumerated().map { "\($0.offset + 1). \(RemotePath.name($0.element))" }
-        let prompt = "Items:\n\(list.joined(separator: "\n"))\n\nRequest: "
+        let list = paths.enumerated().map { "\($0.offset + 1). \(Untrusted.cleanName(RemotePath.name($0.element)))" }
+        let prompt = "Items:\n\(Untrusted.block(source: "item names", list.joined(separator: "\n")))\n\nRequest: "
             + "\(request.trimmingCharacters(in: .whitespacesAndNewlines))\n\nUser's locale: \(language)"
         return try await callTool(model, system: suggestPrompt, tools: suggestTools, prompt: prompt, effort: "low") {
             try checkSuggestions($0, paths: paths)

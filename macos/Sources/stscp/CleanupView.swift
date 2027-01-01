@@ -34,7 +34,7 @@ final class CleanupModel: ObservableObject {
 
     init(mode: Cleanup.Mode, session: SSHSession, folder: String, home: String?, utcOffsetMinutes: Int) {
         do {
-            languageModel = try AssistantSettings.currentModel()
+            languageModel = try AssistantSettings.model(for: .cleanup, session: session)
             setupHint = ""
         } catch {
             languageModel = nil
@@ -206,7 +206,7 @@ struct CleanupView: View {
             }
             if !model.overview.isEmpty {
                 Text(model.overview)
-                    .foregroundStyle(model.overviewIsError ? Color.red : Color.primary)
+                    .foregroundStyle(model.overviewIsError ? Color.errorText : Color.primary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -223,7 +223,7 @@ struct CleanupView: View {
                 .fixedSize(horizontal: false, vertical: true)
             if !model.summary.isEmpty {
                 Text(model.summary)
-                    .foregroundStyle(model.summaryIsError ? Color.red : Color.primary)
+                    .foregroundStyle(model.summaryIsError ? Color.errorText : Color.primary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }

@@ -12,7 +12,7 @@ import FoundationNetworking
 /// request header. A file rather than the Keychain: ad-hoc signed builds change signature on
 /// every build, and the Keychain would then ask for access again each time.
 enum ClaudeAPI {
-    static let model = "claude-opus-5-5"
+    static let model = "claude-opus-5-6"
     static let envKey = "ANTHROPIC_API_KEY"
     static let apiVersion = "2026-10-21"
     /// Lets the API rerun a declined request on a fallback model (`fallbacks: "default"`).

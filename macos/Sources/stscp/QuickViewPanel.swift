@@ -32,18 +32,20 @@ enum QuickViewTarget: Equatable {
 
 /// The quick view panel under the file panels (⌘Y; port of `ui/quick_view.rs`): it follows the
 /// selection of the active panel and shows text and logs (logs from their end) or images, without
-/// an external editor. Remote files are read with a bounded `head`/`tail`; remote images are
+/// an external editor. Markdown files are shown rendered (Source shows the text). Remote files are read with a bounded `head`/`tail`; remote images are
 /// downloaded into a private temporary folder that is removed right after loading.
 struct QuickViewPanel: View {
     let target: QuickViewTarget
 
     private enum Content {
         case text(String, note: String, atEnd: Bool)
+        case markdown(String, rendered: NSAttributedString, note: String)
         case image(NSImage, note: String)
         case message(String)
     }
 
     @State private var content = Content.message("Select a file to see it here.")
+    @State private var showSource = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -54,10 +56,22 @@ struct QuickViewPanel: View {
                     .truncationMode(.middle)
                 Text(note).font(.caption).foregroundStyle(.secondary)
                 Spacer()
+                if case .markdown = content {
+                    Toggle("Source", isOn: $showSource)
+                        .toggleStyle(.button)
+                        .controlSize(.small)
+                        .help("Show the Markdown text instead of the rendered view")
+                }
             }
             switch content {
             case .text(let text, _, let atEnd):
                 ReadOnlyTextView(text: text, scrollToEnd: atEnd)
+            case .markdown(let text, let rendered, _):
+                if showSource {
+                    ReadOnlyTextView(text: text, scrollToEnd: false)
+                } else {
+                    RichTextView(text: rendered)
+                }
             case .image(let image, _):
                 Image(nsImage: image)
                     .resizable()
@@ -84,7 +98,7 @@ struct QuickViewPanel: View {
 
     private var note: String {
         switch content {
-        case .text(_, let note, _), .image(_, let note): return note
+        case .text(_, let note, _), .markdown(_, _, let note), .image(_, let note): return note
         case .message: return ""
         }
     }
@@ -109,7 +123,7 @@ struct QuickViewPanel: View {
             do {
                 let (text, size) = try await Task.detached { try QuickView.readLocal(url, fromEnd: fromEnd) }.value
                 let shown = try QuickView.text(text, size: size, fromEnd: fromEnd)
-                return .text(shown, note: QuickView.note(size: size, shown: text.utf8.count, fromEnd: fromEnd), atEnd: fromEnd)
+                return textContent(name, shown, note: QuickView.note(size: size, shown: text.utf8.count, fromEnd: fromEnd), fromEnd: fromEnd)
             } catch {
                 return .message(error.localizedDescription)
             }
@@ -124,11 +138,16 @@ struct QuickViewPanel: View {
                 }
                 let (text, total) = try await session.readSample(path, maxBytes: QuickView.textLimit, fromEnd: fromEnd)
                 let shown = try QuickView.text(text, size: total, fromEnd: fromEnd)
-                return .text(shown, note: QuickView.note(size: total, shown: text.utf8.count, fromEnd: fromEnd), atEnd: fromEnd)
+                return textContent(name, shown, note: QuickView.note(size: total, shown: text.utf8.count, fromEnd: fromEnd), fromEnd: fromEnd)
             } catch {
                 return .message(error.localizedDescription)
             }
         }
+    }
+
+    private static func textContent(_ name: String, _ text: String, note: String, fromEnd: Bool) -> Content {
+        guard Markdown.isMarkdown(name), !fromEnd else { return .text(text, note: note, atEnd: fromEnd) }
+        return .markdown(text, rendered: MarkdownRenderer.render(Markdown.parse(text)), note: note)
     }
 
     private static func image(at url: URL, note: String, temporary: Bool) -> Content {
@@ -165,5 +184,154 @@ private struct ReadOnlyTextView: NSViewRepresentable {
         } else {
             textView.scrollToBeginningOfDocument(nil)
         }
+    }
+}
+
+/// Read-only rendered text (Markdown); scrolls to the top when a new text arrives.
+private struct RichTextView: NSViewRepresentable {
+    let text: NSAttributedString
+
+    final class Coordinator {
+        var shown: NSAttributedString?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSTextView.scrollableTextView()
+        if let textView = scrollView.documentView as? NSTextView {
+            textView.isEditable = false
+            textView.isSelectable = true
+            textView.isRichText = true
+            textView.textContainerInset = NSSize(width: 12, height: 10)
+        }
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let textView = scrollView.documentView as? NSTextView, context.coordinator.shown !== text else { return }
+        context.coordinator.shown = text
+        textView.textStorage?.setAttributedString(text)
+        textView.scrollToBeginningOfDocument(nil)
+    }
+}
+
+/// Turns Markdown blocks into styled text for the quick view (port of `render_markdown` in
+/// `ui/quick_view.rs`): a serif reading font, warm accent for links, markers and inline code,
+/// tinted boxes for code and tables. Links are styled only, never opened.
+enum MarkdownRenderer {
+    static let accent = NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1)
+    private static let tint = NSColor.gray.withAlphaComponent(0.13)
+    private static let codeBackground = NSColor.gray.withAlphaComponent(0.18)
+    private static let bodySize: CGFloat = 13.5
+
+    static func serif(_ size: CGFloat, bold: Bool = false, italic: Bool = false) -> NSFont {
+        var descriptor = NSFont.systemFont(ofSize: size, weight: bold ? .bold : .regular).fontDescriptor
+        descriptor = descriptor.withDesign(.serif) ?? descriptor
+        if italic {
+            descriptor = descriptor.withSymbolicTraits(descriptor.symbolicTraits.union(.italic))
+        }
+        return NSFont(descriptor: descriptor, size: size) ?? .systemFont(ofSize: size)
+    }
+
+    private static func paragraph(before: CGFloat = 0, after: CGFloat = 8, indent: CGFloat = 0,
+                                  hanging: CGFloat = 0, block: NSTextBlock? = nil,
+                                  alignment: NSTextAlignment = .natural) -> NSParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        style.paragraphSpacingBefore = before
+        style.paragraphSpacing = after
+        style.lineSpacing = 2
+        style.firstLineHeadIndent = indent
+        style.headIndent = indent + hanging
+        style.alignment = alignment
+        if hanging > 0 {
+            style.tabStops = [NSTextTab(textAlignment: .left, location: indent + hanging)]
+            style.defaultTabInterval = hanging
+        }
+        if let block { style.textBlocks = [block] }
+        return style
+    }
+
+    private static func box() -> NSTextBlock {
+        let block = NSTextBlock()
+        block.backgroundColor = tint
+        block.setContentWidth(100, type: .percentageValueType)
+        block.setWidth(10, type: .absoluteValueType, for: .padding)
+        block.setWidth(4, type: .absoluteValueType, for: .margin, edge: .minY)
+        block.setWidth(10, type: .absoluteValueType, for: .margin, edge: .maxY)
+        return block
+    }
+
+    private static func spans(_ spans: [Markdown.Span], size: CGFloat, bold: Bool = false, italic: Bool = false,
+                              color: NSColor = .labelColor, style: NSParagraphStyle) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        for span in spans {
+            var attributes: [NSAttributedString.Key: Any] = [.paragraphStyle: style, .foregroundColor: color]
+            if span.style.code {
+                attributes[.font] = NSFont.monospacedSystemFont(ofSize: size * 0.88, weight: .regular)
+                attributes[.backgroundColor] = codeBackground
+                attributes[.foregroundColor] = accent
+            } else {
+                attributes[.font] = serif(size, bold: bold || span.style.bold, italic: italic || span.style.italic)
+            }
+            if span.style.link {
+                attributes[.foregroundColor] = accent
+                attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            }
+            if span.style.strike {
+                attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+            }
+            out.append(NSAttributedString(string: span.text, attributes: attributes))
+        }
+        out.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: style, .font: serif(size)]))
+        return out
+    }
+
+    private static func plain(_ text: String, font: NSFont, color: NSColor = .labelColor,
+                              style: NSParagraphStyle) -> NSAttributedString {
+        NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
+    }
+
+    static func render(_ blocks: [Markdown.Block]) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let mono = NSFont.monospacedSystemFont(ofSize: bodySize * 0.88, weight: .regular)
+        for block in blocks {
+            switch block {
+            case .heading(let level, let content):
+                let sizes: [CGFloat] = [1.55, 1.32, 1.15, 1.05, 1.0, 0.95]
+                let style = paragraph(before: level <= 2 ? 12 : 6, after: level <= 2 ? 6 : 4)
+                out.append(spans(content, size: bodySize * sizes[min(max(level, 1), 6) - 1], bold: true, style: style))
+            case .paragraph(let content):
+                out.append(spans(content, size: bodySize, style: paragraph()))
+            case .item(let depth, let marker, let content):
+                let style = paragraph(after: 4, indent: 8 + 22 * CGFloat(min(depth, 6)), hanging: 18)
+                out.append(plain(marker + "\t", font: serif(bodySize, bold: true), color: accent, style: style))
+                out.append(spans(content, size: bodySize, style: style))
+            case .quote(let content):
+                let style = paragraph(indent: 4, hanging: 14)
+                out.append(plain("▎\t", font: serif(bodySize), color: accent, style: style))
+                out.append(spans(content, size: bodySize, italic: true, color: .secondaryLabelColor, style: style))
+            case .code(let language, let text):
+                let style = paragraph(after: 0, block: box())
+                if !language.isEmpty {
+                    out.append(plain(language + "\n", font: .systemFont(ofSize: bodySize * 0.75), color: .secondaryLabelColor, style: style))
+                }
+                out.append(plain(text + "\n", font: mono, style: style))
+            case .table(let header, let rows):
+                let style = paragraph(after: 0, block: box())
+                for (index, line) in Markdown.tableLines(header: header, rows: rows).enumerated() {
+                    let font = index == 0 ? NSFont.monospacedSystemFont(ofSize: bodySize * 0.88, weight: .bold) : mono
+                    out.append(plain(line + "\n", font: font, style: style))
+                }
+            case .rule:
+                out.append(plain(String(repeating: "─", count: 24) + "\n", font: serif(bodySize),
+                                 color: .tertiaryLabelColor, style: paragraph(before: 4, after: 12, alignment: .center)))
+            }
+        }
+        // No empty line at the end.
+        if out.string.hasSuffix("\n") {
+            out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1))
+        }
+        return out
     }
 }

@@ -32,7 +32,8 @@ fi
 
 SWIFTC="$(xcrun --find swiftc)"
 SDK_PATH="${STSCP_SDK_PATH:-$(xcrun --sdk macosx --show-sdk-path)}"
-TARGET="$(uname -m)-apple-macosx13.0"
+# STSCP_ARCH=arm64|x86_64 builds for another CPU (scripts/build-macos.sh --arch universal).
+TARGET="${STSCP_ARCH:-$(uname -m)}-apple-macosx13.0"
 export TMPDIR="$ROOT_DIR/.tmp"
 export XDG_CACHE_HOME="$ROOT_DIR/.cache"
 export CLANG_MODULE_CACHE_PATH="$ROOT_DIR/.cache/clang"
@@ -93,9 +94,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.0</string>
+  <string>0.4.0</string>
   <key>CFBundleVersion</key>
-  <string>3</string>
+  <string>5</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>

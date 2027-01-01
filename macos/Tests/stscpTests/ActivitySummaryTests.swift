@@ -5,7 +5,7 @@ import Foundation
 import Testing
 @testable import stscp
 
-private func record(_ direction: TransferRecord.Direction, _ local: String, _ remote: String) -> TransferRecord {
+private func record(_ direction: TransferDirection, _ local: String, _ remote: String) -> TransferRecord {
     TransferRecord(direction: direction, local: local, remote: remote, isDirectory: false, bytes: 1000, seconds: 0.5,
                    compressed: false, isMove: false)
 }

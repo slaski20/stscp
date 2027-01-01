@@ -92,7 +92,7 @@ enum CommandAgent {
         }
 
         private func shown(_ side: Side, _ path: String) -> String {
-            excluded(side, path) ? "(hidden: on the user's AI exclusion list)" : path
+            excluded(side, path) ? "(hidden: on the user's AI exclusion list)" : Untrusted.cleanName(path)
         }
 
         private func selectionText(_ side: Side, _ paths: [String]) -> String {
@@ -131,7 +131,7 @@ enum CommandAgent {
 
     static func selectionText(_ paths: [String]) -> String {
         guard !paths.isEmpty else { return "nothing" }
-        let shown = paths.prefix(20).joined(separator: ", ")
+        let shown = paths.prefix(20).map(Untrusted.cleanName).joined(separator: ", ")
         return paths.count > 20 ? "\(shown) and \(paths.count - 20) more" : shown
     }
 
@@ -259,6 +259,8 @@ enum CommandAgent {
         var exclude: [String] = []
         var isMove = false
         var problem: String?
+        /// Set by `markOutOfScope`: the item runs only if the user checks it.
+        var warning: String?
 
         var title: String {
             let name = (source as NSString).lastPathComponent
@@ -288,7 +290,7 @@ enum CommandAgent {
 
     struct Plan: Equatable, Sendable {
         let summary: String
-        let items: [PlanItem]
+        var items: [PlanItem]
     }
 
     enum Outcome: Equatable, Sendable {
@@ -466,6 +468,55 @@ enum CommandAgent {
         return Plan(summary: summary, items: items)
     }
 
+    // MARK: - Scope checks
+
+    /// Whether `path` is `folder` or inside it.
+    static func isWithin(_ path: String, _ folder: String) -> Bool {
+        var folder = folder
+        while folder.hasSuffix("/") { folder.removeLast() }
+        return folder.isEmpty || path == folder || path.hasPrefix(folder + "/")
+    }
+
+    /// Paths written in the request (`/srv/app`, `~/logs`), resolved on `side`.
+    static func mentionedPaths(_ context: Context, _ side: Side, _ request: String) -> [String] {
+        request.split(whereSeparator: \.isWhitespace).compactMap { word -> String? in
+            var word = String(word).trimmingCharacters(in: CharacterSet(charactersIn: "'\"`()[]{}<>,;:!?"))
+            while word.hasSuffix(".") { word.removeLast() }
+            guard word.hasPrefix("/") || word.hasPrefix("~") else { return nil }
+            return context.resolve(side, word)
+        }
+    }
+
+    /// Flags actions that a model steered by text in a file or a name could slip into a plan:
+    /// those that touch paths outside both the panel folder of their side and any folder named in
+    /// the request, and deletions of a panel folder itself or of a folder that contains it.
+    static func markOutOfScope(_ plan: inout Plan, context: Context, request: String) {
+        for index in plan.items.indices where plan.items[index].problem == nil {
+            var item = plan.items[index]
+            let side = item.kind.sourceSide
+            var touched = [(side, item.source)]
+            if let folder = item.destinationFolder { touched.append((side.other, folder)) }
+            var outside: [String] = []
+            for (side, path) in touched {
+                guard let folder = context.folder(side) else { continue }
+                if item.kind.isDelete, path == item.source, isWithin(folder, path) {
+                    item.warning = "This deletes \(Untrusted.cleanName(path)), which is the panel folder or contains it. "
+                        + "Check that this is what you asked for."
+                    break
+                }
+                let named = mentionedPaths(context, side, request)
+                if !isWithin(path, folder), !named.contains(where: { isWithin(path, $0) }) {
+                    outside.append(Untrusted.cleanName(path))
+                }
+            }
+            if item.warning == nil, !outside.isEmpty {
+                item.warning = "Outside the panel folders and the folders in your request: "
+                    + "\(outside.joined(separator: ", ")). Check that this is what you asked for."
+            }
+            plan.items[index] = item
+        }
+    }
+
     // MARK: - Tool execution
 
     private static func number(_ value: JSONValue) -> Double? {
@@ -493,7 +544,7 @@ enum CommandAgent {
     static func formatEntries(_ heading: String, _ entries: [Entry], truncated: Bool, limit: Int) -> String {
         var lines = [heading, "kind\tsize_bytes\tmodified\tpath"]
         for entry in entries {
-            lines.append("\(entry.isDirectory ? "dir" : "file")\t\(entry.size.map(String.init) ?? "-")\t\(entry.modified)\t\(entry.path)")
+            lines.append("\(entry.isDirectory ? "dir" : "file")\t\(entry.size.map(String.init) ?? "-")\t\(entry.modified)\t\(Untrusted.cleanName(entry.path))")
         }
         if truncated {
             lines.append("(stopped after \(limit) entries; narrow the search to see the rest)")
@@ -608,7 +659,10 @@ enum CommandAgent {
                 try Task.checkCancellation()
                 results.append((call, outcome))
             }
-            if let accepted { return .plan(accepted) }
+            if var accepted {
+                Self.markOutOfScope(&accepted, context: context, request: request)
+                return .plan(accepted)
+            }
             messages += model.toolResults(results)
         }
         throw Failure("\(name) needed too many steps. Try a more specific request.")

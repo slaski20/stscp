@@ -211,6 +211,18 @@ final class LocalPanelModel: ObservableObject {
         }
     }
 
+    /// Creates an empty file; a taken name gets a number ("name 2.txt"), nothing is overwritten.
+    func createFile(named name: String) {
+        guard let fileName = sanitizedName(name, fallback: "New File.txt") else { return }
+        let url = availableURL(for: currentURL.appendingPathComponent(fileName))
+        do {
+            try Data().write(to: url, options: .withoutOverwriting)
+            reload()
+        } catch {
+            self.error = LocalOperationError(message: "Cannot create file: \(error.localizedDescription)")
+        }
+    }
+
     func renameSelected(to newName: String) {
         guard let item = selectedItems.first else { return }
         guard let targetName = sanitizedName(newName, fallback: item.name) else { return }
@@ -248,10 +260,18 @@ final class LocalPanelModel: ObservableObject {
     func changePermissions(_ targets: [FilePermissions.Target], to mode: Int) {
         var errors: [String] = []
         for target in targets {
+            let name = (target.path as NSString).lastPathComponent
+            let wanted = mode & FilePermissions.mask
             do {
-                try fileManager.setAttributes([.posixPermissions: mode & FilePermissions.mask], ofItemAtPath: target.path)
+                try fileManager.setAttributes([.posixPermissions: wanted], ofItemAtPath: target.path)
             } catch {
-                errors.append("\((target.path as NSString).lastPathComponent): \(TransferQueue.describe(error))")
+                errors.append("\(name): \(TransferQueue.describe(error))")
+                continue
+            }
+            // Some file systems (SMB shares, NTFS, FAT) accept the call and keep their own modes.
+            if let now = (try? fileManager.attributesOfItem(atPath: target.path)[.posixPermissions] as? Int)
+                .map({ $0 & FilePermissions.mask }), now != wanted {
+                errors.append("\(name): \(FilePermissions.notKeptMessage(FilePermissions.octal(now)))")
             }
         }
         reload()

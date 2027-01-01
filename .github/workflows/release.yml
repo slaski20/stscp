@@ -1,17 +1,16 @@
 # Copyright 2026 slaski20
 # SPDX-License-Identifier: Apache-2.0
 
-# Builds the macOS disk image for a published release and attaches it to that release.
+# Spare way to build the macOS disk image, started by hand only. Releases are built and signed on
+# the maintainer's computer; a DMG from here replaces that one and has to be signed again.
 
 name: Release DMG
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to attach the DMG to (e.g. v0.2.0)
+        description: Release tag to attach the DMG to (e.g. v0.3.0)
         required: true
 
 permissions:
@@ -19,19 +18,22 @@ permissions:
 
 jobs:
   dmg:
-    runs-on: macos-15
+    # Intel runner: hosted arm64 macOS runners are often out of capacity. The DMG is universal.
+    runs-on: macos-15-intel
     defaults:
       run:
         working-directory: macos
     env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      TAG: ${{ inputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
 
-      - name: Build DMG
-        run: scripts/build-dmg.sh
+      - name: Build DMG (universal)
+        run: |
+          scripts/build-macos.sh --arch universal
+          mv build/stscp_*_macos-universal.dmg "build/stscp-${TAG#v}.dmg"
 
       - name: Attach to the release
         env:

@@ -15,7 +15,7 @@ use crate::journal::{self, Journal, ModeChange, Operation};
 use crate::permissions;
 use crate::remote_path;
 use crate::site::{session_passwords, AuthMethod, SiteProfile};
-use crate::ssh::{FindQuery, ItemKind, SshSession, TrashOutcome};
+use crate::ssh::{FindQuery, ItemKind, PendingHostKey, SshError, SshSession, TrashOutcome};
 use crate::sorting::{ls_date_key, sort_items, Day, SortOrder, Sortable};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -97,6 +97,11 @@ pub struct RemotePanelModel {
     pub search: RefCell<Option<SearchResults>>,
     /// The remote home folder of the current connection (holds the server trash).
     pub home: RefCell<Option<String>>,
+    /// A connection that stopped at an unknown host key: the key, the site and the password to
+    /// connect with once the user trusts it. The window asks and takes it.
+    pub pending_host_key: RefCell<Option<(PendingHostKey, SiteProfile, Option<String>)>>,
+    /// Site id and the remote folder it showed last; opened on connecting when it still exists.
+    pub last_folder: RefCell<Option<(String, String)>>,
     /// Changes made on this site, newest last; Undo reverses the newest.
     pub journal: RefCell<Journal>,
     undoing: Cell<bool>,
@@ -124,6 +129,8 @@ impl RemotePanelModel {
             busy: Cell::new(false),
             search: RefCell::new(None),
             home: RefCell::new(None),
+            pending_host_key: RefCell::new(None),
+            last_folder: RefCell::new(None),
             journal: RefCell::new(Journal::default()),
             undoing: Cell::new(false),
             session: RefCell::new(session),
@@ -349,7 +356,18 @@ impl RemotePanelModel {
         match result {
             Ok(home) => {
                 let requested = profile.remote_path.trim();
-                let start = remote_path::resolve(if requested.is_empty() { "." } else { requested }, &home);
+                let mut start = remote_path::resolve(if requested.is_empty() { "." } else { requested }, &home);
+                let last = self.last_folder.borrow().clone().filter(|(site, _)| *site == profile.id);
+                if let Some((_, folder)) = last {
+                    let (probe, path) = (session.clone(), folder.clone());
+                    let kinds = blocking(move || probe.item_kinds(&[path])).await;
+                    if self.connection_id.get() != request {
+                        return;
+                    }
+                    if matches!(kinds.as_deref(), Ok([ItemKind::Directory])) {
+                        start = folder;
+                    }
+                }
                 *self.home.borrow_mut() = Some(home);
                 // The log survives reconnecting to the same site, not switching to another one.
                 self.journal.borrow_mut().bind(&profile.id);
@@ -364,6 +382,9 @@ impl RemotePanelModel {
                 }
                 if self.connection_id.get() != request {
                     return;
+                }
+                if let SshError::HostKeyUnknown(pending) = &error {
+                    *self.pending_host_key.borrow_mut() = Some((pending.clone(), profile.clone(), password.clone()));
                 }
                 *self.state.borrow_mut() = ConnectionState::Failed(error.to_string());
                 self.notify();
@@ -507,7 +528,7 @@ impl RemotePanelModel {
         let target = path.clone();
         // Only a folder this call created is logged, so Undo never removes one that existed.
         let result = blocking(move || {
-            let existed = session.item_kinds(&[target.clone()])?[0] != ItemKind::Missing;
+            let existed = session.item_kinds(std::slice::from_ref(&target))?[0] != ItemKind::Missing;
             session.make_directory(&target).map(|()| !existed)
         })
         .await;
@@ -516,6 +537,25 @@ impl RemotePanelModel {
                 if created {
                     self.record(&site, format!("New folder {name}"), vec![Operation::CreateFolder(path)]);
                 }
+                self.reload().await;
+            }
+            Err(error) => self.set_error(error.to_string()),
+        }
+    }
+
+    /// Creates an empty file in the current folder; an existing name is refused, never overwritten.
+    pub async fn create_file(self: &Rc<Self>, name: &str) {
+        let name = name.trim().to_string();
+        if !self.is_connected() || !self.valid_entry_name(&name) {
+            return;
+        }
+        let session = self.session();
+        let site = self.journal.borrow().site.clone();
+        let path = remote_path::join(&self.current_path(), &name);
+        let target = path.clone();
+        match blocking(move || session.create_file(&target)).await {
+            Ok(()) => {
+                self.record(&site, format!("New file {name}"), vec![Operation::CreateFile(path)]);
                 self.reload().await;
             }
             Err(error) => self.set_error(error.to_string()),
@@ -641,6 +681,54 @@ impl RemotePanelModel {
         self.refresh().await;
         if !outcome.errors.is_empty() {
             self.set_error(format!("Some items were not renamed:\n{}", outcome.errors.join("\n")));
+        }
+    }
+
+    /// Moves items into another folder of the server (rows dropped on a folder) and logs them as
+    /// one Undo step. An item whose name is taken there stays where it is.
+    pub async fn move_into(self: &Rc<Self>, paths: Vec<String>, folder: String) {
+        if !self.is_connected() || paths.is_empty() {
+            return;
+        }
+        let session = self.session();
+        let site = self.journal.borrow().site.clone();
+        let pairs: Vec<(String, String)> =
+            paths.into_iter().map(|p| (p.clone(), remote_path::join(&folder, &remote_path::name(&p)))).collect();
+        let (worker, sent) = (session.clone(), pairs.clone());
+        let results = match blocking(move || worker.rename_many(&sent)).await {
+            Ok(results) => results,
+            Err(error) => {
+                if Arc::ptr_eq(&session, &self.session()) {
+                    // Some items may have moved before the connection failed.
+                    self.refresh().await;
+                    self.set_error(error.to_string());
+                }
+                return;
+            }
+        };
+        if !Arc::ptr_eq(&session, &self.session()) {
+            return;
+        }
+        let target = if folder == "/" { folder.clone() } else { remote_path::name(&folder) };
+        let mut operations = Vec::new();
+        let mut errors = Vec::new();
+        for ((from, to), result) in pairs.into_iter().zip(results) {
+            match result {
+                Ok(()) => operations.push(Operation::Rename { from, to }),
+                Err(reason) if reason == crate::ssh::NAME_TAKEN => {
+                    errors.push(format!("{}: {target} already has an item with this name.", remote_path::name(&from)));
+                }
+                Err(reason) => errors.push(format!("{}: {reason}", remote_path::name(&from))),
+            }
+        }
+        let title = match operations.as_slice() {
+            [Operation::Rename { from, .. }] => format!("Move {} to {target}", remote_path::name(from)),
+            many => format!("Move {} items to {target}", many.len()),
+        };
+        self.record(&site, title, operations);
+        self.refresh().await;
+        if !errors.is_empty() {
+            self.set_error(format!("Some items were not moved:\n{}", errors.join("\n")));
         }
     }
 
@@ -1018,6 +1106,43 @@ mod tests {
             assert!(matches!(*model.state.borrow(), ConnectionState::Failed(_)));
             assert_eq!(session_passwords::get(&site.id), None);
         });
+    }
+
+    #[test]
+    fn moving_into_a_folder_keeps_taken_names_and_is_one_undo_step() {
+        let root = std::env::temp_dir().join(format!("stscp-model-move-{}", crate::site::new_id()));
+        let work = root.join("work");
+        std::fs::create_dir_all(work.join("my docs")).unwrap();
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        for (name, text) in [("it's a.txt", "A"), ("b.txt", "B"), ("sub/x", "X"), ("my docs/b.txt", "old")] {
+            std::fs::write(work.join(name), text).unwrap();
+        }
+        let home = root.clone();
+        run_local(async {
+            let model = RemotePanelModel::new(Box::new(move || crate::ssh::tests::local_shell(&home)));
+            model.connect(profile(), None).await;
+            model.navigate(&work.to_string_lossy()).await;
+            let path = |name: &str| work.join(name).to_string_lossy().into_owned();
+            let read = |name: &str| std::fs::read_to_string(work.join(name)).ok();
+            model.move_into(vec![path("it's a.txt"), path("b.txt"), path("sub")], path("my docs")).await;
+            let error = model.error.borrow_mut().take().unwrap();
+            assert!(error.contains("b.txt: my docs already has"), "{error}");
+            assert_eq!(read("my docs/it's a.txt").as_deref(), Some("A"));
+            assert_eq!(read("my docs/sub/x").as_deref(), Some("X"));
+            assert_eq!(read("my docs/b.txt").as_deref(), Some("old"));
+            assert_eq!(read("b.txt").as_deref(), Some("B"));
+            let names: Vec<String> = model.visible_items().into_iter().map(|i| i.name).collect();
+            assert_eq!(names, ["..", "my docs", "b.txt"]);
+            let entry = model.journal.borrow().last().cloned().unwrap();
+            assert_eq!(entry.title, "Move 2 items to my docs");
+            assert!(entry.details()[0].ends_with("/work/my docs/it's a.txt"), "{:?}", entry.details());
+            model.undo_last().await;
+            assert_eq!(*model.error.borrow(), None);
+            assert_eq!(read("it's a.txt").as_deref(), Some("A"));
+            assert_eq!(read("sub/x").as_deref(), Some("X"));
+            assert!(model.journal.borrow().last().is_none());
+        });
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

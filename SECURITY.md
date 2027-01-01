@@ -21,6 +21,17 @@ Include, where possible:
 You should receive an initial response within a few days. Once a fix is released, the report
 can be disclosed publicly with credit to the reporter, if desired.
 
+## Release signatures
+
+Packages from 0.4.0 on are signed with this minisign key (also in [`stscp.pub`](stscp.pub)):
+
+```
+U0yIbzH8+dbv8e6IdbEA9aAcA9U160YN4L2O0nfAnQqMlHb8yUAHqFDM
+```
+
+See "Checking a download" in the [README](README.md). The secret key is kept on the maintainer's
+computer, not on GitHub. Please report a package whose signature is missing or does not verify.
+
 ## Scope
 
 In scope: shell/argument injection via file names or site settings, unintended remote or local

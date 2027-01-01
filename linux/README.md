@@ -27,18 +27,22 @@ turn that off.
 
 All scripts work from any directory:
 
-| Command | Result |
-|---|---|
-| `linux/run.sh` | build (release) and launch |
-| `linux/scripts/build-app.sh [--debug]` | application binary in `linux/build/stscp` |
-| `linux/scripts/build-deb.sh [--arch amd64\|arm64]` | portable installation packages `linux/build/stscp_<version>_<arch>.deb` (default: both) |
-| `linux/scripts/test.sh` | regression tests (SSH stubbed, no server needed) and build-script checks |
+| Command                                                              | Result                                                                                                    |
+| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `linux/run.sh`                                                       | build (release) and launch                                                                                |
+| `linux/scripts/build-app.sh [--debug]`                               | application binary in `linux/build/stscp`                                                                 |
+| `linux/scripts/build-deb.sh [--arch amd64\|arm64]`                   | portable installation packages `linux/build/stscp_<version>_<arch>.deb` (default: both)                   |
+| `linux/scripts/test.sh`                                              | regression tests (SSH stubbed, no server needed) and build-script checks                                  |
+| `linux/scripts/setup-cross-arm64.sh [--arch amd64\|arm64] [--clean]` | downloads ahead of time what `build-deb.sh` needs for a cross build (default: arm64)                      |
+| `linux/scripts/install-desktop.sh [BINARY]` / `--uninstall`          | desktop entry and icons in `~/.local/share` for a build from source (menu entry, taskbar icon on Wayland) |
+| `linux/scripts/measure.sh [--binary PATH] [--idle S]`                | binary size and dependencies, package sizes, start-up time, idle CPU and memory (in a desktop session)    |
+| `linux/scripts/make-icon-png.py [--icns]`                            | redraws the icons in `linux/data/icons` (and `macos/Resources/AppIcon.icns`) with Pillow                  |
 
 Install the package matching the target computer (`dpkg --print-architecture` shows it:
 `amd64` for Intel/AMD, `arm64` for ARM such as Ubuntu in a VM on an Apple silicon Mac):
 
 ```bash
-sudo apt install ./stscp_0.2.0_amd64.deb     # or ..._arm64.deb
+sudo apt install ./stscp_0.3.0_amd64.deb     # or ..._arm64.deb
 ```
 
 It installs `/usr/bin/stscp`, a desktop entry (stscp in the applications menu) and the icon.
@@ -59,45 +63,19 @@ The same as the macOS app; the full description, with the Ubuntu shortcuts and p
 
 Differences from the macOS build:
 
-| | macOS | Ubuntu |
-|---|---|---|
-| Saved sites | `~/Library/Application Support/stscp/sites.json` | `~/.config/stscp/sites.json` |
-| Preferences | user defaults | `~/.config/stscp/settings.json` |
-| Control sockets, askpass helper | `/tmp`, temp dir | `$XDG_RUNTIME_DIR` (private to the user) |
-| Command key | ⌘ | Ctrl |
-| Open Terminal | ⌥⌘T, Terminal/iTerm2 | Ctrl+Shift+T, GNOME Terminal, Ptyxis, Konsole, kitty, … or any program that accepts `-e` |
-| View (F3) | TextEdit or chosen app | default text editor or any app that opens plain text |
-| Delete (local) | Trash | Trash (freedesktop) |
-| Delete (server) | `~/.stscp-trash`, Undo ⌥⌘Z | `~/.stscp-trash`, Undo Ctrl+Alt+Z |
-| scp request pipelining | always | OpenSSH 9.0+ (Ubuntu 22.04 ships 8.9) |
+|                                 | macOS                                            | Ubuntu                                                                                   |
+| ------------------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| Saved sites                     | `~/Library/Application Support/stscp/sites.json` | `~/.config/stscp/sites.json`                                                             |
+| Preferences                     | user defaults                                    | `~/.config/stscp/settings.json`                                                          |
+| Control sockets, askpass helper | `/tmp`, temp dir                                 | `$XDG_RUNTIME_DIR` (private to the user)                                                 |
+| Command key                     | ⌘                                                | Ctrl                                                                                     |
+| Open Terminal                   | ⌥⌘T, Terminal/iTerm2                             | Ctrl+Shift+T, GNOME Terminal, Ptyxis, Konsole, kitty, … or any program that accepts `-e` |
+| View (F3)                       | TextEdit or chosen app                           | default text editor or any app that opens plain text                                     |
+| Delete (local)                  | Trash                                            | Trash (freedesktop)                                                                      |
+| Delete (server)                 | `~/.stscp-trash`, Undo ⌥⌘Z                       | `~/.stscp-trash`, Undo Ctrl+Alt+Z                                                        |
+| scp request pipelining          | always                                           | OpenSSH 9.0+ (Ubuntu 22.04 ships 8.9)                                                    |
 
 To move sites from a Mac, copy its `sites.json` to `~/.config/stscp/sites.json`; identity-file
 paths may need editing.
 
-## Code layout
-
-- `src/ssh.rs` — `SshSession`: all remote operations and ssh/scp argument building.
-- `src/process.rs` — running processes and `producer | consumer` pipelines without a shell.
-- `src/remote_model.rs`, `src/local_model.rs` — panel state; no GTK widgets, unit-tested.
-- `src/transfer_queue.rs` — parallel transfers, progress polling, verified moves.
-- `src/site.rs`, `src/settings.rs` — saved sites, in-memory passwords, preferences.
-- `src/launchers.rs` — terminal, editor, default app, file manager.
-- `src/http.rs` — minimal HTTP/1.1 client over GIO sockets (TLS for https).
-- `src/claude.rs` — Claude API client and API key storage.
-- `src/llm.rs` — the assistant's model: Claude or Ollama behind one interface.
-- `src/command_agent.rs` — command bar: read-only tools, the Claude loop and plan checks.
-- `src/smart_search.rs` — smart search: the model's search fields, their checks and date ranges.
-- `src/ai_preview.rs` — AI preview: bounded file samples, secret hiding and the questions.
-- `src/error_help.rs` — built-in error explanations and the question to the model.
-- `src/journal.rs`, `src/ai_exclusions.rs` — the operation log behind Undo; the AI exclusion list.
-- `src/folder_sync.rs` — Compare & Sync: local listing, pairing, statuses and the sync plan.
-- `src/batch_rename.rs` — batch rename: templates, find/replace, checks, swap-safe execution.
-- `src/quick_view.rs`, `src/remote_edit.rs` — what the quick view shows; edited copies (F4).
-- `src/ssh_config.rs` — reading hosts from `~/.ssh/config` (Include, `Host *`, ProxyJump).
-- `src/cleanup.rs`, `src/disk_usage.rs`, `src/duplicates.rs` — cleanup plans checked against the
-  candidates found by fixed scans (`du`/`df`/`find`, SHA-256 sums).
-- `src/log_window.rs` — logs in a time window: the model's fields, timestamp prefixes, the answer.
-- `src/ui/` — GTK widgets; `ui/window.rs` holds command dispatch (`CommanderWindow::perform`).
-
-Blocking work (SSH, transfers) runs on worker threads through `background::blocking`; models
-and widgets stay on the GTK main thread.
+## 

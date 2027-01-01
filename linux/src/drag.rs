@@ -74,9 +74,48 @@ pub fn remote_payload(token: &str) -> Option<RemotePayload> {
     }
 }
 
+/// Whether `token` is the newest drag of this process.
+pub fn is_current(token: &str) -> bool {
+    lookup(token).is_some()
+}
+
+/// Rows dropped on a folder of their own panel: the paths that move into `folder`. Items already
+/// in it stay, and an item inside another dragged folder goes along with that folder. Empty when
+/// there is nothing to move or the folder is (inside) one of the dragged items.
+pub fn moves_into(paths: &[String], folder: &str) -> Vec<String> {
+    let inside = |path: &str, parent: &str| {
+        path.strip_prefix(parent).is_some_and(|rest| parent.ends_with('/') || rest.starts_with('/'))
+    };
+    if folder.is_empty() || paths.iter().any(|p| p == folder || inside(folder, p)) {
+        return Vec::new();
+    }
+    paths
+        .iter()
+        .filter(|p| crate::remote_path::parent(p) != folder && !paths.iter().any(|other| inside(p, other)))
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drop_on_a_folder_moves_only_what_can_move() {
+        let paths = |list: &[&str]| list.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let moved = |list: &[&str], folder: &str| moves_into(&paths(list), folder);
+        assert_eq!(moved(&["/w/a", "/w/b"], "/w/docs"), paths(&["/w/a", "/w/b"]));
+        assert_eq!(moved(&["/w/a"], "/"), paths(&["/w/a"]));
+        // Onto itself, into its own subfolder, or a folder that is part of the selection.
+        assert!(moved(&["/w/docs"], "/w/docs").is_empty());
+        assert!(moved(&["/w/docs"], "/w/docs/sub").is_empty());
+        assert!(moved(&["/w/a", "/w/docs"], "/w/docs").is_empty());
+        // A name that only starts the same is another folder.
+        assert_eq!(moved(&["/w/doc"], "/w/docs"), paths(&["/w/doc"]));
+        // Search results: already there, or inside another dragged folder.
+        assert_eq!(moved(&["/w/docs/x", "/w/s", "/w/s/y"], "/w/docs"), paths(&["/w/s"]));
+        assert!(moved(&["/a"], "/").is_empty());
+    }
 
     #[test]
     fn drop_reads_only_the_drag_in_progress() {

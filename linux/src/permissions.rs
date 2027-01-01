@@ -25,7 +25,7 @@ pub fn parse_symbolic(text: &str) -> Option<u32> {
         return None;
     }
     let mut mode = 0;
-    for triple in 0..3 {
+    for (triple, &special) in SPECIALS.iter().enumerate() {
         let base = 1 + triple * 3;
         let shift = (2 - triple) * 3;
         match chars[base] {
@@ -42,8 +42,8 @@ pub fn parse_symbolic(text: &str) -> Option<u32> {
         match chars[base + 2] {
             'x' => mode |= 1 << shift,
             '-' => {}
-            c if c == set => mode |= (1 << shift) | SPECIALS[triple],
-            c if c == unset => mode |= SPECIALS[triple],
+            c if c == set => mode |= (1 << shift) | special,
+            c if c == unset => mode |= special,
             _ => return None,
         }
     }
@@ -68,13 +68,13 @@ pub fn octal(mode: u32) -> String {
 /// `rwxr-xr-x`, with `s`/`S` and `t`/`T` for the special bits, like `ls -l`.
 pub fn symbolic(mode: u32) -> String {
     let mut text = String::new();
-    for triple in 0..3 {
+    for (triple, &special) in SPECIALS.iter().enumerate() {
         let shift = (2 - triple) * 3;
         text.push(if mode & (4 << shift) != 0 { 'r' } else { '-' });
         text.push(if mode & (2 << shift) != 0 { 'w' } else { '-' });
         let execute = mode & (1 << shift) != 0;
         let (set, unset) = if triple == 2 { ('t', 'T') } else { ('s', 'S') };
-        text.push(match (mode & SPECIALS[triple] != 0, execute) {
+        text.push(match (mode & special != 0, execute) {
             (true, true) => set,
             (true, false) => unset,
             (false, true) => 'x',
@@ -91,16 +91,33 @@ pub fn chmod_argument(mode: u32) -> String {
 }
 
 /// Takes `mode path` pairs and prints one line per pair: `o` changed, `m` the item is gone,
-/// `f` failed (the reason goes to stderr). `chmod --` ends the options before the mode, so
-/// paths starting with `-` are safe with GNU and BSD chmod alike.
+/// `f` failed (the reason goes to stderr), `n <mode>` chmod reported success but the item
+/// still has `<mode>` (file systems without Unix permissions, such as SMB shares, NTFS or FAT,
+/// accept chmod and ignore it). `chmod --` ends the options before the mode, so paths starting
+/// with `-` are safe with GNU and BSD chmod alike; GNU/BusyBox `stat -c` or BSD `stat -f`
+/// reads the mode back, and the check is skipped when neither works.
 pub const CHMOD_SCRIPT: &str = r#"while [ "$#" -ge 2 ]; do
-  if err=$(chmod -- "$1" "$2" 2>&1); then echo o
+  if err=$(chmod -- "$1" "$2" 2>&1); then
+    now=$(stat -c %a -- "$2" 2>/dev/null || stat -f %Lp -- "$2" 2>/dev/null)
+    case "$now" in
+      ''|*[!0-7]*) echo o ;;
+      *) if [ "$((0$now))" -eq "$(($1))" ]; then echo o; else echo "n $now"; fi ;;
+    esac
   elif [ ! -e "$2" ] && [ ! -L "$2" ]; then echo m
   else echo f; printf '%s\n' "$err" >&2
   fi
   shift 2
 done
 exit 0"#;
+
+/// The reason shown when the server accepted chmod but the item kept `now` (octal digits).
+pub fn not_kept_message(now: &str) -> String {
+    format!(
+        "The server accepted the change, but the permissions are still {now}: this file system does not \
+         keep Unix permissions (for example a Windows/SMB share, NTFS or FAT disk); its mount or share \
+         settings decide them."
+    )
+}
 
 /// The dialog's text about the items, e.g. “Permissions of notes.txt.”
 pub fn message(names: &[String], skipped_links: usize) -> String {
@@ -123,6 +140,44 @@ pub fn message(names: &[String], skipped_links: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `CHMOD_SCRIPT` with `sh`; `fake_chmod` puts a `chmod` first in PATH that succeeds
+    /// without changing anything, like on an SMB share.
+    fn run_script(pairs: &[(&str, &str)], fake_chmod: bool) -> (String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = std::env::temp_dir().join(format!("stscp-fake-chmod-{}", crate::site::new_id()));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("chmod"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(bin.join("chmod"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        let path = if fake_chmod { format!("{}:{path}", bin.display()) } else { path };
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", CHMOD_SCRIPT, "sh"]).env("PATH", path);
+        for (mode, file) in pairs {
+            command.args([mode, file]);
+        }
+        let output = command.output().unwrap();
+        std::fs::remove_dir_all(&bin).ok();
+        (String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+
+    #[test]
+    fn chmod_script_reports_modes_the_file_system_did_not_keep() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("stscp-chmod-script-{}", crate::site::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("-a file.txt");
+        std::fs::write(&file, "x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let file = file.to_string_lossy().into_owned();
+
+        let (out, _) = run_script(&[(&chmod_argument(0o600), &file)], false);
+        assert_eq!(out, "o\n");
+        let (out, _) = run_script(&[(&chmod_argument(0o640), &file), (&chmod_argument(0o600), &file)], true);
+        assert_eq!(out, "n 600\no\n");
+        assert!(not_kept_message("600").contains("still 600"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn parses_ls_modes() {

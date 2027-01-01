@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use crate::site::{config_dir, write_private_atomic};
 
-pub const MODEL: &str = "claude-opus-5-5";
+pub const MODEL: &str = "claude-opus-5-6";
 const HOST: &str = "api.anthropic.com";
 const API_VERSION: &str = "2026-10-21";
 /// Lets the API rerun a declined request on a fallback model (`fallbacks: "default"`).

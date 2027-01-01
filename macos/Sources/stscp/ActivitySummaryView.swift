@@ -8,6 +8,8 @@ struct ActivitySummaryRequest: Identifiable {
     let id = UUID()
     let summary: ActivitySummary.Summary
     let prompt: String
+    /// The AI setting of the connected site, whose paths the prompt holds.
+    var policy: AIPolicy = .any
 }
 
 /// The Activity Summary (port of `ui/activity.rs`): the built-in summary and tips at once, and the
@@ -20,7 +22,9 @@ struct ActivitySummaryView: View {
     @State private var failure: String?
     @State private var isAsking = false
     @State private var askTask: Task<Void, Never>?
-    private let client = try? AssistantSettings.currentModel()
+    private var client: (any LanguageModel)? {
+        try? AssistantSettings.model(for: .activitySummary, policy: request.policy)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -54,7 +58,7 @@ struct ActivitySummaryView: View {
                         if let answer { paragraph(answer).textSelection(.enabled) }
                         if let failure {
                             Text(failure)
-                                .foregroundStyle(.red)
+                                .foregroundStyle(Color.errorText)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         caption("Sends the summary and the last \(ActivitySummary.promptTransfers) transfers (paths, sizes, "

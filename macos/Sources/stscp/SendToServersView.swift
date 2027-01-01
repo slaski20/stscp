@@ -17,6 +17,7 @@ struct SendToServersView: View {
     /// A checked server, connected, with what to send there.
     struct Ready {
         let session: SSHSession
+        let site: SiteProfile
         let items: [(url: URL, planned: MultiServer.Planned)]
     }
 
@@ -154,7 +155,7 @@ struct SendToServersView: View {
                 if let password, site.authMethod == .password { SessionPasswords.shared.set(password, for: site.id) }
                 text.append("\(site.name) — \(folder)")
                 text += MultiServer.describe(items.map(\.planned)).map { "    " + $0 }
-                connected.append(Ready(session: session, items: items))
+                connected.append(Ready(session: session, site: site, items: items))
             case .failure(let error):
                 text.append("\(error.localizedDescription)\n    nothing will be sent there")
             }

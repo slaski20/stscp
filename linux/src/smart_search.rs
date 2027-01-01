@@ -41,7 +41,11 @@ impl SearchContext {
     fn describe(&self) -> String {
         format!(
             "Current date and time: {}\nUser's locale: {}\nServer: {}\n- home folder: {}\n- remote panel folder: {}",
-            self.now, self.language, self.site, self.home, self.folder
+            self.now,
+            self.language,
+            self.site,
+            crate::untrusted::clean_name(&self.home),
+            crate::untrusted::clean_name(&self.folder)
         )
     }
 
@@ -134,7 +138,7 @@ pub fn parse_size(value: &Value) -> Result<Option<u64>, String> {
         return Ok(None);
     }
     if let Some(bytes) = value.as_f64() {
-        return (bytes.is_finite() && bytes >= 0.0).then(|| Some(bytes as u64)).ok_or("A size must not be negative.".into());
+        return (bytes.is_finite() && bytes >= 0.0).then_some(Some(bytes as u64)).ok_or("A size must not be negative.".into());
     }
     let text = value.as_str().ok_or("A size must be a string such as \"500 MB\".")?;
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();

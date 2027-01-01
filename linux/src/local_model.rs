@@ -181,7 +181,7 @@ impl LocalPanelModel {
                 let is_directory = meta.is_dir();
                 Some(LocalFileItem {
                     kind: kind_description(&name, is_directory),
-                    size: (!is_directory).then(|| meta.len()),
+                    size: (!is_directory).then_some(meta.len()),
                     modified: meta.modified().ok(),
                     is_symlink: link.file_type().is_symlink(),
                     path,
@@ -223,7 +223,7 @@ impl LocalPanelModel {
 
     pub fn go_parent(&self) {
         if let Some(parent) = self.current().parent() {
-            self.navigate(&parent.to_path_buf());
+            self.navigate(parent);
         }
     }
 
@@ -245,6 +245,18 @@ impl LocalPanelModel {
                 self.reload();
             }
             Err(error) => self.set_error(format!("Cannot create folder: {error}")),
+        }
+    }
+
+    /// Creates an empty file; a taken name gets a number ("name 2.txt"), nothing is overwritten.
+    pub fn create_file(&self, name: &str) {
+        let Some(name) = self.sanitized_name(name, "New File.txt") else { return };
+        let target = available_path(&self.current().join(name));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            Ok(_) => {
+                self.reload();
+            }
+            Err(error) => self.set_error(format!("Cannot create file: {error}")),
         }
     }
 
@@ -291,10 +303,18 @@ impl LocalPanelModel {
         use std::os::unix::fs::PermissionsExt;
         let mut errors = Vec::new();
         for target in targets {
-            let permissions = fs::Permissions::from_mode(mode & crate::permissions::MASK);
-            if let Err(error) = fs::set_permissions(&target.path, permissions) {
-                let name = Path::new(&target.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let wanted = mode & crate::permissions::MASK;
+            let name = Path::new(&target.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Err(error) = fs::set_permissions(&target.path, fs::Permissions::from_mode(wanted)) {
                 errors.push(format!("{name}: {error}"));
+                continue;
+            }
+            // Some file systems (SMB shares, NTFS, FAT) accept the call and keep their own modes.
+            if let Ok(metadata) = fs::metadata(&target.path) {
+                let now = metadata.permissions().mode() & crate::permissions::MASK;
+                if now != wanted {
+                    errors.push(format!("{name}: {}", crate::permissions::not_kept_message(&crate::permissions::octal(now))));
+                }
             }
         }
         self.reload();
@@ -411,6 +431,21 @@ mod tests {
         assert_eq!(names(&dir), ["example.txt"]);
         assert!(model.error.borrow().is_none());
         model.create_folder("..");
+        assert!(model.error.borrow().is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_file_never_overwrites() {
+        let dir = temp_dir();
+        fs::write(dir.join("a.txt"), "keep").unwrap();
+        let model = model(&dir);
+        model.create_file("a.txt");
+        model.create_file("");
+        assert_eq!(names(&dir), ["New File.txt", "a 2.txt", "a.txt"]);
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "keep");
+        assert_eq!(fs::read(dir.join("a 2.txt")).unwrap().len(), 0);
+        model.create_file("..");
         assert!(model.error.borrow().is_some());
         fs::remove_dir_all(dir).unwrap();
     }

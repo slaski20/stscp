@@ -52,15 +52,35 @@ struct RemoteDragPayload: Codable, Transferable {
 enum InternalDrag {
     private(set) static var local: LocalDragPayload?
     private(set) static var remote: RemoteDragPayload?
+    /// The panel model the newest drag started in.
+    private static weak var source: AnyObject?
 
-    static func provider(for payload: LocalDragPayload) -> NSItemProvider {
+    static func provider(for payload: LocalDragPayload, from panel: AnyObject? = nil) -> NSItemProvider {
         local = payload
+        source = panel
         return provider(payload, type: .stscpLocalPayload)
     }
 
-    static func provider(for payload: RemoteDragPayload) -> NSItemProvider {
+    static func provider(for payload: RemoteDragPayload, from panel: AnyObject? = nil) -> NSItemProvider {
         remote = payload
+        source = panel
         return provider(payload, type: .stscpRemotePayload)
+    }
+
+    /// Whether the newest drag started in this panel.
+    static func started(in panel: AnyObject) -> Bool { source === panel }
+
+    /// Rows dropped on a folder of their own panel: the paths that move into `folder`. Items
+    /// already in it stay, and an item inside another dragged folder goes along with that folder.
+    /// Empty when there is nothing to move or the folder is (inside) one of the dragged items.
+    static func movesInto(_ folder: String, paths: [String]) -> [String] {
+        func inside(_ path: String, _ parent: String) -> Bool {
+            path != parent && path.hasPrefix(parent.hasSuffix("/") ? parent : parent + "/")
+        }
+        guard !folder.isEmpty, !paths.contains(where: { $0 == folder || inside(folder, $0) }) else { return [] }
+        return paths.filter { path in
+            RemotePath.parent(of: path) != folder && !paths.contains { inside(path, $0) }
+        }
     }
 
     /// The dragged payload of `type`: from the pasteboard, or the one this process started dragging.

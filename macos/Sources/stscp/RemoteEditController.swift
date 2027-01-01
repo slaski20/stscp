@@ -92,7 +92,7 @@ final class RemoteEditController: ObservableObject {
                         edit.file.markSynced(upload.hash, remoteStamp: stamp)
                         edit.busy = false
                     }
-                case .failed:
+                case .failed, .cancelled:
                     // The next save tries again; the transfer list shows why it failed.
                     edit.upload = nil
                 default:

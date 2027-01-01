@@ -202,7 +202,8 @@ pub fn show(
             for item in plan.items {
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                 let check = gtk::CheckButton::new();
-                check.set_active(item.problem.is_none());
+                // Actions outside the request's folders wait for the user to tick them.
+                check.set_active(item.problem.is_none() && item.warning.is_none());
                 check.set_sensitive(item.problem.is_none());
                 check.set_valign(gtk::Align::Start);
                 let icon = gtk::Image::from_icon_name(icon_for(item.kind));
@@ -214,6 +215,9 @@ pub fn show(
                 text.append(&wrapped_label(&item.detail(), &["dim-label", "caption"]));
                 if let Some(problem) = &item.problem {
                     text.append(&wrapped_label(problem, &["error", "caption"]));
+                }
+                if let Some(warning) = &item.warning {
+                    text.append(&wrapped_label(&format!("⚠ {warning}"), &["warning", "caption"]));
                 }
                 row.append(&check);
                 row.append(&icon);
@@ -284,10 +288,15 @@ pub fn show(
                 match outcome {
                     Ok(Outcome::Plan(plan)) => {
                         let problems = plan.items.iter().filter(|i| i.problem.is_some()).count();
-                        status.set_text(&match problems {
-                            0 => "Check the plan, then press Run.".to_string(),
-                            n => format!("Check the plan, then press Run. {n} action(s) cannot run and are unchecked."),
-                        });
+                        let warnings = plan.items.iter().filter(|i| i.problem.is_none() && i.warning.is_some()).count();
+                        let mut text = "Check the plan, then press Run.".to_string();
+                        if problems > 0 {
+                            text += &format!(" {problems} action(s) cannot run and are unchecked.");
+                        }
+                        if warnings > 0 {
+                            text += &format!(" {warnings} action(s) go beyond your request and are unchecked.");
+                        }
+                        status.set_text(&text);
                         show_plan(plan);
                     }
                     Ok(Outcome::Message(text)) => status.set_text(&text),

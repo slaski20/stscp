@@ -57,7 +57,7 @@ final class SmartSearchModel: ObservableObject {
 
     init(context: SmartSearch.Context, session: SSHSession) {
         do {
-            languageModel = try AssistantSettings.currentModel()
+            languageModel = try AssistantSettings.model(for: .smartSearch, session: session)
             setupHint = ""
         } catch {
             languageModel = nil
@@ -163,7 +163,7 @@ struct SmartSearchView: View {
             HStack(spacing: 8) {
                 if model.isRunning { ProgressView().controlSize(.small) }
                 Text(model.status)
-                    .foregroundStyle(model.statusIsError ? Color.red : Color.primary)
+                    .foregroundStyle(model.statusIsError ? Color.errorText : Color.primary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }

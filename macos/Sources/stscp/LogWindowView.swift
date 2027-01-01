@@ -27,7 +27,7 @@ final class LogWindowModel: ObservableObject {
 
     init(context: SmartSearch.Context, session: SSHSession) {
         do {
-            languageModel = try AssistantSettings.currentModel()
+            languageModel = try AssistantSettings.model(for: .logs, session: session)
             setupHint = ""
         } catch {
             languageModel = nil
@@ -182,7 +182,7 @@ struct LogWindowView: View {
             }
             ScrollView {
                 Text(model.answer)
-                    .foregroundStyle(model.answerIsError ? Color.red : Color.primary)
+                    .foregroundStyle(model.answerIsError ? Color.errorText : Color.primary)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

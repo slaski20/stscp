@@ -117,7 +117,8 @@ struct EditorSettingsSection: View {
                     .disabled(settings.isUsingDefault)
             }
         } header: {
-            Text("Editor for viewing (F3) and editing (F4) files")
+            SettingsCardHeader(title: "Editor for viewing (F3) and editing (F4) files",
+                               symbol: "square.and.pencil", color: SettingsPage.applications.color)
         }
     }
 }

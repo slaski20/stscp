@@ -14,9 +14,23 @@ struct LocalPanelView: View {
     /// Opens the Permissions dialog for the selection (chmod).
     let onPermissions: () -> Void
     let onDropDownload: (RemoteDragPayload) -> Bool
+    /// Paths of this panel dropped on one of its folders: moves them into that folder.
+    let onMoveInto: ([String], String) -> Void
+    /// "This Mac" in the right panel: the other panel is local too, so transfers are local copies.
+    var title = "Local"
+    var otherIsLocal = false
+    /// Rows dragged from the other local panel; nil when the other panel is a server.
+    var onDropLocal: (([LocalDragPayload.Entry]) -> Bool)?
+    /// Shows a server in this panel again (right panel in "This Mac" mode only).
+    var onShowServer: (() -> Void)?
+    /// The path is a text field (⌘L).
+    @Binding var isEditingPath: Bool
 
     @State private var isDropTargeted = false
-    @State private var pathFieldText = ""
+    /// The folder row that rows dragged within this panel would move into.
+    @State private var dropRow: String?
+    /// Free bytes on the disk of the current folder, for the status line.
+    @State private var freeBytes: Int64?
 
     private let sizeFormatter = ByteCountFormatter()
     private let dateFormatter: DateFormatter = {
@@ -32,19 +46,27 @@ struct LocalPanelView: View {
 
     var body: some View {
         DropTargetContainer(
-            acceptedTypes: [NSPasteboard.PasteboardType(UTType.stscpRemotePayload.identifier)],
+            acceptedTypes: [NSPasteboard.PasteboardType(UTType.stscpRemotePayload.identifier)]
+                + (onDropLocal != nil ? [NSPasteboard.PasteboardType(UTType.stscpLocalPayload.identifier)] : []),
+            rowDrop: rowDrop,
             onEntered: { isDropTargeted = true },
             onExited: { isDropTargeted = false },
             onPerform: { pasteboard in handleDrop(pasteboard) }
         ) {
             VStack(spacing: 0) {
                 header
-                Divider()
+                    .background(isActive ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.025))
+                Rectangle()
+                    .fill(isActive ? Color.accentColor : Color(nsColor: .separatorColor))
+                    .frame(height: isActive ? 2 : 1)
                 columnHeader
                 Divider()
                 fileList
+                Divider()
+                statusBar
             }
-            .background(isActive ? Color.accentColor.opacity(0.06) : Color.clear)
+            .task(id: model.currentURL) { freeBytes = Self.freeSpace(at: model.currentURL) }
+            .background(isActive ? Color.accentColor.opacity(0.02) : Color.clear)
             .overlay(isDropTargeted ? Color.accentColor.opacity(0.12) : Color.clear)
             .border(isDropTargeted ? Color.accentColor : Color.clear, width: 2)
             .contentShape(Rectangle())
@@ -53,14 +75,36 @@ struct LocalPanelView: View {
         }
     }
 
-    private func navigateToTypedPath() {
-        let trimmed = pathFieldText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let expanded = (trimmed as NSString).expandingTildeInPath
-        model.navigate(to: URL(fileURLWithPath: expanded))
+    private var rowDrop: RowDrop {
+        RowDrop(
+            type: NSPasteboard.PasteboardType(UTType.stscpLocalPayload.identifier),
+            isOwnDrag: { InternalDrag.started(in: model) },
+            accepts: { !movedPaths(into: $0).isEmpty },
+            hover: { dropRow = $0 },
+            perform: { row in
+                guard let folder = model.visibleItems.first(where: { $0.id == row }) else { return }
+                onMoveInto(movedPaths(into: row), folder.url.path)
+            }
+        )
+    }
+
+    /// What the drag in progress would move into the folder row, empty when it cannot.
+    private func movedPaths(into row: String) -> [String] {
+        guard let folder = model.visibleItems.first(where: { $0.id == row }), folder.isDirectory,
+              let payload = InternalDrag.local else { return [] }
+        return InternalDrag.movesInto(folder.url.path, paths: payload.entries.map(\.path))
     }
 
     private func handleDrop(_ pasteboard: NSPasteboard) -> Bool {
+        if let onDropLocal,
+           let payload = InternalDrag.payload(LocalDragPayload.self, uti: .stscpLocalPayload, from: pasteboard) {
+            // Rows dropped back onto their own folder stay where they are.
+            let folder = model.currentURL.standardizedFileURL.path
+            let entries = payload.entries.filter {
+                URL(fileURLWithPath: $0.path).deletingLastPathComponent().standardizedFileURL.path != folder
+            }
+            return !entries.isEmpty && onDropLocal(entries)
+        }
         guard let payload = InternalDrag.payload(RemoteDragPayload.self, uti: .stscpRemotePayload, from: pasteboard),
               !payload.entries.isEmpty else { return false }
         return onDropDownload(payload)
@@ -72,18 +116,13 @@ struct LocalPanelView: View {
                 Image(systemName: "desktopcomputer")
                     .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
 
-                Text("Local")
+                Text(title)
                     .font(.headline)
 
-                TextField("Path", text: $pathFieldText, onCommit: navigateToTypedPath)
-                    .textFieldStyle(.plain)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .onAppear { pathFieldText = model.currentURL.path }
-                    .onChange(of: model.currentURL) { newValue in pathFieldText = newValue.path }
-
-                Spacer()
+                PathBarView(path: model.currentURL.path, isEditing: $isEditingPath) { path in
+                    onActivate()
+                    model.navigate(to: URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
+                }
 
                 Button {
                     model.reload()
@@ -92,6 +131,16 @@ struct LocalPanelView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Refresh")
+
+                if let onShowServer {
+                    Button {
+                        onShowServer()
+                    } label: {
+                        Image(systemName: "server.rack")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Show a server in this panel again (⌘⇧L)")
+                }
             }
 
             HStack(spacing: 8) {
@@ -122,6 +171,30 @@ struct LocalPanelView: View {
         .font(.caption)
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
+    }
+
+    /// Items, selection and free space (see `PanelStatus`).
+    private var statusBar: some View {
+        let selected = model.selectedItems.map { (isDirectory: $0.isDirectory, size: $0.size) }
+        let totals = PanelStatus.selectionTotals(selected)
+        let count = model.visibleItems.filter { !$0.isParentNavigation }.count
+        let text = PanelStatus.summary(items: count, selected: totals.count, selectedBytes: totals.bytes, free: freeBytes,
+                                       size: { sizeFormatter.string(fromByteCount: $0) })
+        return Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 3)
+            .background(Color.primary.opacity(0.025))
+    }
+
+    private static func freeSpace(at url: URL) -> Int64? {
+        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 { return important }
+        return values?.volumeAvailableCapacity.map { Int64($0) }
     }
 
     private var fileList: some View {
@@ -171,7 +244,9 @@ struct LocalPanelView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(isSelected ? Color.accentColor.opacity(0.25) : Color.clear)
+        .background(isSelected || dropRow == item.id ? Color.accentColor.opacity(0.25) : Color.clear)
+        .background { if item.isDirectory { DropRowMarker(id: item.id) } }
+        .overlay { if dropRow == item.id { Rectangle().strokeBorder(Color.accentColor, lineWidth: 2) } }
         .contentShape(Rectangle())
         .gesture(
             TapGesture(count: 2)
@@ -180,14 +255,18 @@ struct LocalPanelView: View {
         )
         .contextMenu {
             Button("Open") { open(item) }
-            Button("Copy to Remote") { transferSelection(move: false) }
-            Button("Move to Remote") { transferSelection(move: true) }
+            Button(otherIsLocal ? "Copy to Other Panel" : "Copy to Remote") { transferSelection(move: false) }
+            Button(otherIsLocal ? "Move to Other Panel" : "Move to Remote") { transferSelection(move: true) }
             Button("Reveal in Finder") { reveal(item) }
             Button("Copy Path") { copyPath(item) }
             if !item.isParentNavigation {
+                Button("Rename…") { run(.rename, on: item) }
                 Button("Permissions…") { changePermissions(item) }
                 Button("Send to Servers…") { run(.sendToServers, on: item) }
             }
+            Divider()
+            Button("New Folder…") { runInFolder(.newFolder) }
+            Button("New File…") { runInFolder(.newFile) }
             Divider()
             Button("Go to Parent") { model.goParent() }
         }
@@ -195,7 +274,7 @@ struct LocalPanelView: View {
         if item.isParentNavigation {
             content
         } else {
-            content.onDrag { InternalDrag.provider(for: dragPayload(for: item)) }
+            content.onDrag { InternalDrag.provider(for: dragPayload(for: item), from: model) }
         }
     }
 
@@ -235,6 +314,12 @@ struct LocalPanelView: View {
     }
 
     /// Selects the right-clicked item (unless it is part of the selection) and runs a window command on it.
+    /// Runs a window command on this panel's folder (New Folder, New File).
+    private func runInFolder(_ action: CommanderAction) {
+        onActivate()
+        NotificationCenter.default.post(name: .commanderAction, object: action)
+    }
+
     private func run(_ action: CommanderAction, on item: LocalFileItem) {
         if !model.selection.contains(item.id) { model.selection = [item.id] }
         onActivate()
@@ -265,7 +350,7 @@ struct LocalPanelView: View {
 
     private func iconName(for item: LocalFileItem) -> String {
         if item.isParentNavigation { return "arrowshape.turn.up.left.fill" }
-        return item.isDirectory ? "folder.fill" : "doc"
+        return item.isDirectory ? "folder.fill" : FileKind.of(item.name).systemImage
     }
 
     private func sizeText(for item: LocalFileItem) -> String {

@@ -75,6 +75,21 @@ enum FolderSync {
             }
         }
 
+        /// The text for two local folders ("This Mac" in the right panel): left and right.
+        func description(localPair: Bool) -> String {
+            guard localPair else { return description }
+            switch self {
+            case .upload: return "Copy left → right"
+            case .download: return "Copy right → left"
+            case .deleteRemote: return "Delete on the right (to the Trash)"
+            case .deleteLocal: return "Delete on the left (to the Trash)"
+            case .skip(let reason):
+                return "Skipped: " + reason.replacingOccurrences(of: "this Mac", with: "the left")
+                    .replacingOccurrences(of: "the server", with: "the right")
+            case .withFolder, .none: return description
+            }
+        }
+
         var isQuiet: Bool {
             switch self {
             case .none, .withFolder: return true
@@ -230,6 +245,21 @@ enum FolderSync {
             }
             if !deleteLocal.isEmpty { lines.append("Move \(count(deleteLocal.count, "item", "items")) on this Mac to the Trash") }
             if skipped > 0 { lines.append("Skip \(count(skipped, "item", "items"))") }
+            if lines.isEmpty { lines.append("Nothing to do: the folders are in sync.") }
+            return lines
+        }
+
+        /// The summary for two local folders: left and right, deletes to the Trash.
+        func summary(localPair: Bool) -> [String] {
+            guard localPair else { return summary }
+            func count(_ n: Int) -> String { n == 1 ? "1 item" : "\(n) items" }
+            var lines: [String] = []
+            if !uploads.isEmpty { lines.append("Copy \(count(uploads.count)) left → right") }
+            if !downloads.isEmpty { lines.append("Copy \(count(downloads.count)) right → left") }
+            if replaced > 0 { lines.append("\(replaced == 1 ? "1 file is" : "\(replaced) files are") replaced by the newer version") }
+            if !deleteRemote.isEmpty { lines.append("Move \(count(deleteRemote.count)) on the right to the Trash") }
+            if !deleteLocal.isEmpty { lines.append("Move \(count(deleteLocal.count)) on the left to the Trash") }
+            if skipped > 0 { lines.append("Skip \(count(skipped))") }
             if lines.isEmpty { lines.append("Nothing to do: the folders are in sync.") }
             return lines
         }

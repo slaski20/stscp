@@ -15,11 +15,18 @@ struct RemotePanelView: View {
     let onPermissions: () -> Void
     let onOpenSiteManager: () -> Void
     let onDropUpload: ([LocalDragPayload.Entry]) -> Void
+    /// Paths of this panel dropped on one of its folders: moves them into that folder.
+    let onMoveInto: ([String], String) -> Void
     /// Explains a connection failure (the message shown in the placeholder).
     var onExplain: (String) -> Void = { _ in }
+    /// Shows this Mac in this panel instead of a server (⌘⇧L).
+    var onShowThisMac: () -> Void = {}
+    /// The path is a text field (⌘L).
+    @Binding var isEditingPath: Bool
 
     @State private var isDropTargeted = false
-    @State private var pathFieldText = ""
+    /// The folder row that rows dragged within this panel would move into.
+    @State private var dropRow: String?
 
     private let sizeFormatter = ByteCountFormatter()
 
@@ -30,16 +37,20 @@ struct RemotePanelView: View {
     var body: some View {
         DropTargetContainer(
             acceptedTypes: [NSPasteboard.PasteboardType(UTType.stscpLocalPayload.identifier), .fileURL],
+            rowDrop: rowDrop,
             onEntered: { isDropTargeted = true },
             onExited: { isDropTargeted = false },
             onPerform: { pasteboard in handleDrop(pasteboard) }
         ) {
             VStack(spacing: 0) {
                 header
-                Divider()
+                    .background(isActive ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.025))
+                Rectangle()
+                    .fill(isActive ? Color.accentColor : Color(nsColor: .separatorColor))
+                    .frame(height: isActive ? 2 : 1)
                 content
             }
-            .background(isActive ? Color.accentColor.opacity(0.06) : Color.clear)
+            .background(isActive ? Color.accentColor.opacity(0.02) : Color.clear)
             .overlay(isDropTargeted ? Color.accentColor.opacity(0.12) : Color.clear)
             .border(isDropTargeted ? Color.accentColor : Color.clear, width: 2)
             .contentShape(Rectangle())
@@ -48,10 +59,26 @@ struct RemotePanelView: View {
         }
     }
 
-    private func navigateToTypedPath() {
-        let trimmed = pathFieldText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, model.isConnected else { return }
-        Task { await model.navigate(to: trimmed) }
+    private var rowDrop: RowDrop {
+        RowDrop(
+            type: NSPasteboard.PasteboardType(UTType.stscpRemotePayload.identifier),
+            isOwnDrag: { InternalDrag.started(in: model) },
+            accepts: { !movedPaths(into: $0).isEmpty },
+            hover: { dropRow = $0 },
+            perform: { row in
+                guard let folder = model.visibleItems.first(where: { $0.id == row }) else { return }
+                onMoveInto(movedPaths(into: row), folder.path)
+            }
+        )
+    }
+
+    /// What the drag in progress would move into the folder row, empty when it cannot.
+    private func movedPaths(into row: String) -> [String] {
+        guard model.isConnected, let folder = model.visibleItems.first(where: { $0.id == row }), folder.isDirectory,
+              // While search results are shown, the first row is the way back, not a folder to move into.
+              !(folder.isParentNavigation && model.search != nil),
+              let payload = InternalDrag.remote, payload.connectionToken == model.connectionToken else { return [] }
+        return InternalDrag.movesInto(folder.path, paths: payload.entries.map(\.path))
     }
 
     private func handleDrop(_ pasteboard: NSPasteboard) -> Bool {
@@ -82,9 +109,12 @@ struct RemotePanelView: View {
             placeholder(
                 systemImage: "network.slash",
                 title: "Not connected",
-                message: "Open the Site Manager to connect to an SFTP server.",
+                message: "Open the Site Manager to connect to an SFTP server, or show a second folder of this Mac here.",
                 actionTitle: "Site Manager...",
-                action: onOpenSiteManager
+                action: onOpenSiteManager,
+                secondaryTitle: "This Mac",
+                secondaryAction: onShowThisMac,
+                secondaryHelp: "Show a folder of this Mac in this panel, to copy between two local folders (⌘⇧L)"
             )
         case .connecting:
             placeholder(systemImage: "network", title: "Connecting...", message: model.profile?.subtitle ?? "", actionTitle: nil, action: nil)
@@ -96,19 +126,24 @@ struct RemotePanelView: View {
                 actionTitle: "Site Manager...",
                 action: onOpenSiteManager,
                 secondaryTitle: "Explain",
-                secondaryAction: { onExplain(message) }
+                secondaryAction: { onExplain(message) },
+                secondaryHelp: "What went wrong and how to fix it"
             )
         case .connected:
             VStack(spacing: 0) {
                 columnHeader
                 Divider()
                 fileList
+                Divider()
+                statusBar
             }
+            .task(id: "\(model.connectionToken)\n\(model.currentPath)") { await model.refreshStatus() }
         }
     }
 
     private func placeholder(systemImage: String, title: String, message: String, actionTitle: String?, action: (() -> Void)?,
-                             secondaryTitle: String? = nil, secondaryAction: (() -> Void)? = nil) -> some View {
+                             secondaryTitle: String? = nil, secondaryAction: (() -> Void)? = nil,
+                             secondaryHelp: String = "") -> some View {
         VStack(spacing: 12) {
             Spacer()
             Image(systemName: systemImage)
@@ -127,11 +162,12 @@ struct RemotePanelView: View {
                 if let actionTitle, let action {
                     Button(actionTitle, action: action)
                         .controlSize(.large)
+                        .buttonStyle(.borderedProminent)
                 }
                 if let secondaryTitle, let secondaryAction {
                     Button(secondaryTitle, action: secondaryAction)
                         .controlSize(.large)
-                        .help("What went wrong and how to fix it")
+                        .help(secondaryHelp)
                 }
             }
             Spacer()
@@ -143,19 +179,16 @@ struct RemotePanelView: View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: model.isConnected ? "network" : "network.slash")
-                    .foregroundStyle(model.isConnected ? Color.green : (isActive ? Color.accentColor : Color.secondary))
+                    .foregroundStyle(model.isConnected ? Color.successText : (isActive ? Color.accentColor : Color.secondary))
 
                 Text("Remote")
                     .font(.headline)
 
                 if model.isConnected {
-                    TextField("Path", text: $pathFieldText, onCommit: navigateToTypedPath)
-                        .textFieldStyle(.plain)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .onAppear { pathFieldText = model.currentPath }
-                        .onChange(of: model.currentPath) { newValue in pathFieldText = newValue }
+                    PathBarView(path: model.currentPath, isEditing: $isEditingPath) { path in
+                        onActivate()
+                        Task { await model.navigate(to: path) }
+                    }
                 } else if let profile = model.profile {
                     Text(profile.subtitle)
                         .font(.callout)
@@ -167,7 +200,7 @@ struct RemotePanelView: View {
                         .controlSize(.small)
                 }
 
-                Spacer()
+                if !model.isConnected { Spacer() }
 
                 if model.isConnected {
                     Button {
@@ -283,7 +316,9 @@ struct RemotePanelView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(isSelected ? Color.accentColor.opacity(0.25) : Color.clear)
+        .background(isSelected || dropRow == item.id ? Color.accentColor.opacity(0.25) : Color.clear)
+        .background { if item.isDirectory { DropRowMarker(id: item.id) } }
+        .overlay { if dropRow == item.id { Rectangle().strokeBorder(Color.accentColor, lineWidth: 2) } }
         .contentShape(Rectangle())
         .gesture(
             TapGesture(count: 2)
@@ -296,6 +331,7 @@ struct RemotePanelView: View {
             Button("Move to Local") { transferSelection(move: true) }
             Button("Copy Path") { copyPath(item) }
             if !item.isParentNavigation {
+                Button("Rename…") { run(.rename, on: item) }
                 Button("Permissions…") { changePermissions(item) }
                 if !item.isDirectory {
                     Button("Versions…") { run(.versions, on: item) }
@@ -303,13 +339,16 @@ struct RemotePanelView: View {
                 Button("Copy to Another Server…") { run(.copyToServer, on: item) }
             }
             Divider()
+            Button("New Folder…") { runInFolder(.newFolder) }
+            Button("New File…") { runInFolder(.newFile) }
+            Divider()
             Button("Go to Parent") { Task { await model.goParent() } }
         }
 
         if item.isParentNavigation {
             content
         } else {
-            content.onDrag { InternalDrag.provider(for: dragPayload(for: item)) }
+            content.onDrag { InternalDrag.provider(for: dragPayload(for: item), from: model) }
         }
     }
 
@@ -349,6 +388,12 @@ struct RemotePanelView: View {
     }
 
     /// Selects the right-clicked item (unless it is part of the selection) and runs a window command on it.
+    /// Runs a window command on this panel's folder (New Folder, New File).
+    private func runInFolder(_ action: CommanderAction) {
+        onActivate()
+        NotificationCenter.default.post(name: .commanderAction, object: action)
+    }
+
     private func run(_ action: CommanderAction, on item: RemoteFileItem) {
         if !model.selection.contains(item.id) { model.selection = [item.id] }
         onActivate()
@@ -379,7 +424,34 @@ struct RemotePanelView: View {
     private func iconName(for item: RemoteFileItem) -> String {
         if item.isParentNavigation { return "arrowshape.turn.up.left.fill" }
         if item.isSymlink { return "arrow.triangle.branch" }
-        return item.isDirectory ? "folder.fill" : "doc"
+        return item.isDirectory ? "folder.fill" : FileKind.of(item.name).systemImage
+    }
+
+    /// Items, selection and free space, then the server and the round trip (see `PanelStatus`).
+    private var statusBar: some View {
+        let selected = model.selectedItems.map { (isDirectory: $0.isDirectory, size: $0.size) }
+        let totals = PanelStatus.selectionTotals(selected)
+        let count = model.visibleItems.filter { !$0.isParentNavigation }.count
+        // Search results span many folders and disks, so no free space there.
+        let free = model.search == nil ? model.freeSpace : nil
+        let summary = PanelStatus.summary(items: count, selected: totals.count, selectedBytes: totals.bytes, free: free,
+                                          size: { sizeFormatter.string(fromByteCount: $0) })
+        let connection = PanelStatus.connection(site: model.profile?.subtitle ?? "", roundTripMs: model.roundTripMs)
+        return HStack(spacing: 12) {
+            Text(summary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(connection)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help("The server and how long the last status check took over the connection")
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 3)
+        .background(Color.primary.opacity(0.025))
     }
 
     private func sizeText(for item: RemoteFileItem) -> String {

@@ -187,7 +187,12 @@ pub fn build(input: &Value, context: &SearchContext) -> Result<LogQuery, String>
 pub fn prepare(model: &dyn Model, context: &SearchContext, request: &str) -> Result<ToolAnswer<LogQuery>, String> {
     let prompt = format!(
         "Current date and time: {}\nUser's locale: {}\nServer: {}\n- home folder: {}\n- remote panel folder: {}\n\nRequest: {}",
-        context.now, context.language, context.site, context.home, context.folder, request.trim()
+        context.now,
+        context.language,
+        context.site,
+        crate::untrusted::clean_name(&context.home),
+        crate::untrusted::clean_name(&context.folder),
+        request.trim()
     );
     llm::call_tool(model, SYSTEM_PROMPT, &tool(), &prompt, "low", |input| build(input, context))
 }
@@ -205,15 +210,20 @@ pub fn answer_prompt(query: &LogQuery, request: &str, files: &[String], fragment
     let mut parts = vec![
         format!("The user's question: {}", request.trim()),
         format!("Window (server clock): {}", query.window()),
-        format!("Log files in {} changed since then ({}):\n{}", query.folder, files.len(), files.join("\n")),
+        format!(
+            "Log files in {} changed since then ({}):\n{}",
+            crate::untrusted::clean_name(&query.folder),
+            files.len(),
+            crate::untrusted::block("file list", &files.iter().map(|f| crate::untrusted::clean_name(f)).collect::<Vec<_>>().join("\n"))
+        ),
     ];
     for fragment in fragments {
         let (text, _) = ai_preview::redact(&fragment.text);
         let cut = if fragment.truncated { " (cut; more lines matched)" } else { "" };
         if text.trim().is_empty() {
-            parts.push(format!("{}: no lines in the window.", fragment.path));
+            parts.push(format!("{}: no lines in the window.", crate::untrusted::clean_name(&fragment.path)));
         } else {
-            parts.push(format!("{}{cut}:\n<<<\n{}\n>>>", fragment.path, text.trim_end()));
+            parts.push(crate::untrusted::block(&format!("lines of {}{cut}", fragment.path), text.trim_end()));
         }
     }
     parts.push(format!("Reply in the user's language (locale {language})."));

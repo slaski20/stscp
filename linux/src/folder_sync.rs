@@ -94,6 +94,23 @@ impl Action {
             Self::None => "Nothing to do".into(),
         }
     }
+
+    /// The text for two local folders ("This Computer" in the right panel): left and right.
+    pub fn describe_for(&self, local_pair: bool) -> String {
+        if !local_pair {
+            return self.describe();
+        }
+        match self {
+            Self::Upload => "Copy left → right".into(),
+            Self::Download => "Copy right → left".into(),
+            Self::DeleteRemote => "Delete on the right (to the Trash)".into(),
+            Self::DeleteLocal => "Delete on the left (to the Trash)".into(),
+            Self::Skip(reason) => {
+                format!("Skipped: {}", reason.replace("this computer", "the left").replace("the server", "the right"))
+            }
+            Self::WithFolder(_) | Self::None => self.describe(),
+        }
+    }
 }
 
 /// One path found on either side.
@@ -303,6 +320,38 @@ impl Plan {
         }
         lines
     }
+
+    /// The summary for two local folders: left and right, deletes to the Trash.
+    pub fn summary_for(&self, local_pair: bool) -> Vec<String> {
+        if !local_pair {
+            return self.summary();
+        }
+        let count = |n: usize| if n == 1 { "1 item".to_string() } else { format!("{n} items") };
+        let mut lines = Vec::new();
+        if !self.uploads.is_empty() {
+            lines.push(format!("Copy {} left → right", count(self.uploads.len())));
+        }
+        if !self.downloads.is_empty() {
+            lines.push(format!("Copy {} right → left", count(self.downloads.len())));
+        }
+        if self.replaced > 0 {
+            let files = if self.replaced == 1 { "1 file is".to_string() } else { format!("{} files are", self.replaced) };
+            lines.push(format!("{files} replaced by the newer version"));
+        }
+        if !self.delete_remote.is_empty() {
+            lines.push(format!("Move {} on the right to the Trash", count(self.delete_remote.len())));
+        }
+        if !self.delete_local.is_empty() {
+            lines.push(format!("Move {} on the left to the Trash", count(self.delete_local.len())));
+        }
+        if self.skipped > 0 {
+            lines.push(format!("Skip {}", count(self.skipped)));
+        }
+        if lines.is_empty() {
+            lines.push("Nothing to do: the folders are in sync.".into());
+        }
+        lines
+    }
 }
 
 pub fn plan(rows: &[Row], direction: SyncDirection, delete_extra: bool) -> Plan {
@@ -331,6 +380,19 @@ pub fn plan(rows: &[Row], direction: SyncDirection, delete_extra: bool) -> Plan 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wording_for_two_local_folders() {
+        let plan = super::Plan {
+            uploads: vec![super::Transfer { path: "a".into(), is_directory: false, size: 1 }],
+            delete_remote: vec!["b".into(), "c".into()],
+            ..Default::default()
+        };
+        assert_eq!(plan.summary_for(true), vec!["Copy 1 item left → right", "Move 2 items on the right to the Trash"]);
+        assert_eq!(plan.summary_for(false), plan.summary());
+        assert_eq!(super::Action::Skip("newer on the server".into()).describe_for(true), "Skipped: newer on the right");
+        assert_eq!(super::Action::Download.describe_for(true), "Copy right → left");
+    }
+
     use super::*;
 
     fn file(path: &str, size: u64, modified: i64) -> TreeEntry {

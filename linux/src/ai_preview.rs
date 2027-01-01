@@ -73,46 +73,8 @@ pub struct Sample {
     pub from_end: bool,
 }
 
-const SECRET_KEYS: &[&str] =
-    &["password", "passwd", "passphrase", "secret", "token", "api_key", "apikey", "api-key", "private_key", "credential", "auth_key"];
-
-/// `password=x`, `api_key: "x"` inside a longer line, e.g. a log line or a URL query.
-fn inline_secret() -> &'static regex::Regex {
-    static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    PATTERN.get_or_init(|| {
-        let keys = SECRET_KEYS.iter().map(|k| regex::escape(k)).collect::<Vec<_>>().join("|");
-        regex::Regex::new(&format!(r#"(?i)([\w.-]*(?:{keys})[\w.-]*["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&"']+)"#)).unwrap()
-    })
-}
-
-/// Replaces the value of `key = value` / `key: value` lines whose key names a secret, and of
-/// such pairs inside longer lines (logs, URLs).
-pub fn redact(text: &str) -> (String, usize) {
-    let mut hidden = 0;
-    let lines: Vec<String> = text
-        .split('\n')
-        .map(|line| {
-            let Some(at) = line.find(['=', ':']) else { return line.to_string() };
-            let key = line[..at].trim().trim_matches(|c| c == '"' || c == '\'').to_lowercase();
-            let value = line[at + 1..].trim();
-            let looks_like_key = !key.is_empty() && key.len() <= 60 && !key.contains(char::is_whitespace)
-                || key.starts_with("export ") || key.starts_with("set ");
-            if looks_like_key && !value.is_empty() && SECRET_KEYS.iter().any(|s| key.contains(s)) {
-                hidden += 1;
-                format!("{} [hidden by stscp]", &line[..=at])
-            } else {
-                let mut found = 0;
-                let replaced = inline_secret().replace_all(line, |caps: &regex::Captures| {
-                    found += 1;
-                    format!("{}[hidden by stscp]", &caps[1])
-                });
-                hidden += found;
-                replaced.into_owned()
-            }
-        })
-        .collect();
-    (lines.join("\n"), hidden)
-}
+/// Hides secret values (settings named like secrets, tokens, private key blocks).
+pub use crate::secrets::redact;
 
 /// Checks raw text read from a file of `size` bytes and trims a cut-off line at the cut.
 pub fn sample(label: &str, raw: &str, size: u64, from_end: bool) -> Result<Sample, String> {
@@ -204,7 +166,7 @@ fn describe(sample: &Sample) -> String {
         (true, true) => format!("only the last {} KB", sample.text.len().div_ceil(1024)),
         (true, false) => format!("only the first {} KB", sample.text.len().div_ceil(1024)),
     };
-    format!("{} ({} bytes; {part}):\n<<<\n{}\n>>>", sample.label, sample.size, sample.text)
+    crate::untrusted::block(&format!("{} ({} bytes; {part})", sample.label, sample.size), &sample.text)
 }
 
 /// The question sent with the task's system prompt; secrets are already hidden.
@@ -319,7 +281,7 @@ mod tests {
         };
         let model = crate::llm::ClaudeModel { client };
         let config = sample("/etc/app.conf on the server", "port = 8080\npassword = s3cret\n", 30, false).unwrap();
-        assert_eq!(ask(&model, Task::Explain, &[config.clone()], "co robi port?", "pl_PL").unwrap(), "Ustawia port.");
+        assert_eq!(ask(&model, Task::Explain, std::slice::from_ref(&config), "co robi port?", "pl_PL").unwrap(), "Ustawia port.");
         let body = sent.lock().unwrap()[0].to_string();
         assert!(body.contains("port = 8080") && body.contains("co robi port?") && body.contains("pl_PL"));
         assert!(!body.contains("s3cret"));

@@ -75,32 +75,30 @@ struct TransferSettingsSection: View {
                 Text("Parallel transfers: \(settings.parallelTransfers)")
             }
             Toggle("Compress folder transfers (gzip)", isOn: $settings.compressFolderTransfers)
+        } header: {
+            SettingsCardHeader(title: "Speed", symbol: "arrow.up.arrow.down", color: SettingsPage.transfers.color)
+        }
+        Section {
             Toggle("Keep versions of replaced server files", isOn: $settings.keepVersions)
                 .help("Before an upload replaces a file on the server, its old content is kept in "
                     + "~/.stscp-trash/versions (the newest \(FileVersions.kept) per file).")
             Toggle("Verify transfers with SHA-256", isOn: $settings.verifyTransfers)
                 .help("After each file transfer, both copies are compared; a difference fails the transfer.")
         } header: {
-            Text("Transfers")
-        }
-        Section {
-            Toggle("Show the function key bar (F3–F8)", isOn: $settings.showFunctionBar)
-            Toggle("Show labels on toolbar buttons", isOn: $settings.toolbarLabels)
-        } header: {
-            Text("Window")
+            SettingsCardHeader(title: "Safety", symbol: "checkmark.shield.fill", color: SettingsPage.privacy.color)
         }
     }
 }
 
-struct SettingsView: View {
+struct WindowSettingsSection: View {
+    @ObservedObject var settings: TransferSettings
+
     var body: some View {
-        Form {
-            EditorSettingsSection(settings: EditorSettings.shared)
-            TerminalSettingsSection(settings: TerminalSettings.shared)
-            TransferSettingsSection(settings: TransferSettings.shared)
-            AssistantSettingsSection()
+        Section {
+            Toggle("Show the function key bar (F3–F8)", isOn: $settings.showFunctionBar)
+            Toggle("Show labels on toolbar buttons", isOn: $settings.toolbarLabels)
+        } header: {
+            SettingsCardHeader(title: "Bars and toolbar", symbol: "macwindow", color: SettingsPage.window.color)
         }
-        .padding(20)
-        .frame(width: 480)
     }
 }
