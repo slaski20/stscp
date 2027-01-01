@@ -16,8 +16,11 @@ All notable changes to this project are documented here. The format is based on
 - Unfinished transfers survive closing stscp. **Resume** continues a big file from where it stopped
   and checks the whole file with SHA-256 at the end.
 - Folders in the Site Manager.
+- Drag one or more selected items onto a folder in the same panel to move them there. On the server,
+  Undo moves them back.
 - Clickable path in both panels: one click to any parent folder; ⌘L / Ctrl+L to type a path.
 - Connecting shows the folders used last time on the site (can be turned off per site).
+- Release packages are signed with minisign; the README shows how to check a download.
 
 ### Changed
 

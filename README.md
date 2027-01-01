@@ -51,6 +51,22 @@ xattr -dr com.apple.quarantine /Applications/stscp.app
 On Ubuntu 22.04+ (GTK 4.6+), download `stscp_<version>_amd64.deb` or `..._arm64.deb` and run
 `sudo apt install ./stscp_<version>_amd64.deb`.
 
+### Checking a download
+
+From 0.4.0 on, every package in a release has a [minisign](https://jedisct1.github.io/minisign/)
+signature, `<package>.minisig2`. Download it next to the package and run the command below. It needs
+minisign 2 or newer; older versions (0.12 and before, as in many distributions) cannot read these
+signatures.
+
+```bash
+minisign -Vm stscp-<version>.dmg -P U0yIbzH8+dbv8e6IdbEA9aAcA9U160YN4L2O0nfAnQqMlHb8yUAHqFDM
+```
+
+It must print `Signature and comment signature verified`, and the trusted comment must name the
+file you downloaded. The same key is in [`stscp.pub`](stscp.pub). The signature shows that the
+package was released by the maintainer and not changed since; it does not replace Apple
+notarization, so Gatekeeper still asks on the first launch.
+
 ## Building from source
 
 The macOS app is in `macos/`, the Ubuntu port in `linux/`. `./run.sh` in the repository root builds
