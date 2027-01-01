@@ -18,3 +18,4 @@ local.md
 # Scripts: only the ones needed to build and package are tracked.
 **/scripts/*
 **/ROADMAP.md
+release-notes*
