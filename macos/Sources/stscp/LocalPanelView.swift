@@ -14,6 +14,8 @@ struct LocalPanelView: View {
     /// Opens the Permissions dialog for the selection (chmod).
     let onPermissions: () -> Void
     let onDropDownload: (RemoteDragPayload) -> Bool
+    /// Paths of this panel dropped on one of its folders: moves them into that folder.
+    let onMoveInto: ([String], String) -> Void
     /// "This Mac" in the right panel: the other panel is local too, so transfers are local copies.
     var title = "Local"
     var otherIsLocal = false
@@ -25,6 +27,8 @@ struct LocalPanelView: View {
     @Binding var isEditingPath: Bool
 
     @State private var isDropTargeted = false
+    /// The folder row that rows dragged within this panel would move into.
+    @State private var dropRow: String?
     /// Free bytes on the disk of the current folder, for the status line.
     @State private var freeBytes: Int64?
 
@@ -44,6 +48,7 @@ struct LocalPanelView: View {
         DropTargetContainer(
             acceptedTypes: [NSPasteboard.PasteboardType(UTType.stscpRemotePayload.identifier)]
                 + (onDropLocal != nil ? [NSPasteboard.PasteboardType(UTType.stscpLocalPayload.identifier)] : []),
+            rowDrop: rowDrop,
             onEntered: { isDropTargeted = true },
             onExited: { isDropTargeted = false },
             onPerform: { pasteboard in handleDrop(pasteboard) }
@@ -68,6 +73,26 @@ struct LocalPanelView: View {
             .onTapGesture { onActivate() }
             .onChange(of: model.selection) { _ in onActivate() }
         }
+    }
+
+    private var rowDrop: RowDrop {
+        RowDrop(
+            type: NSPasteboard.PasteboardType(UTType.stscpLocalPayload.identifier),
+            isOwnDrag: { InternalDrag.started(in: model) },
+            accepts: { !movedPaths(into: $0).isEmpty },
+            hover: { dropRow = $0 },
+            perform: { row in
+                guard let folder = model.visibleItems.first(where: { $0.id == row }) else { return }
+                onMoveInto(movedPaths(into: row), folder.url.path)
+            }
+        )
+    }
+
+    /// What the drag in progress would move into the folder row, empty when it cannot.
+    private func movedPaths(into row: String) -> [String] {
+        guard let folder = model.visibleItems.first(where: { $0.id == row }), folder.isDirectory,
+              let payload = InternalDrag.local else { return [] }
+        return InternalDrag.movesInto(folder.url.path, paths: payload.entries.map(\.path))
     }
 
     private func handleDrop(_ pasteboard: NSPasteboard) -> Bool {
@@ -219,7 +244,9 @@ struct LocalPanelView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(isSelected ? Color.accentColor.opacity(0.25) : Color.clear)
+        .background(isSelected || dropRow == item.id ? Color.accentColor.opacity(0.25) : Color.clear)
+        .background { if item.isDirectory { DropRowMarker(id: item.id) } }
+        .overlay { if dropRow == item.id { Rectangle().strokeBorder(Color.accentColor, lineWidth: 2) } }
         .contentShape(Rectangle())
         .gesture(
             TapGesture(count: 2)
@@ -247,7 +274,7 @@ struct LocalPanelView: View {
         if item.isParentNavigation {
             content
         } else {
-            content.onDrag { InternalDrag.provider(for: dragPayload(for: item)) }
+            content.onDrag { InternalDrag.provider(for: dragPayload(for: item), from: model) }
         }
     }
 

@@ -224,6 +224,8 @@ enum Route {
     Download(Arc<SshSession>),
     /// Copies between two local panels, into the panel on this side.
     Local(Side),
+    /// Moves within the local panel on this side, into one of its folders.
+    Within(Side),
 }
 
 /// A batch of transfers waiting for overwrite confirmation, bound to the session it was checked
@@ -561,6 +563,14 @@ impl CommanderWindow {
                         }
                     })
                 },
+                move_into: {
+                    let this = this.clone();
+                    Box::new(move |paths, folder| {
+                        if let Some(w) = this.borrow().as_ref() {
+                            w.move_within(paths, folder, Side::Local);
+                        }
+                    })
+                },
             },
             {
                 let this = this.clone();
@@ -589,6 +599,14 @@ impl CommanderWindow {
                     Box::new(move |items, is_move| {
                         if let Some(w) = this.borrow().as_ref() {
                             w.copy_local_entries(local_entries(items), Side::Local, is_move);
+                        }
+                    })
+                },
+                move_into: {
+                    let this = this.clone();
+                    Box::new(move |paths, folder| {
+                        if let Some(w) = this.borrow().as_ref() {
+                            w.move_within(paths, folder, Side::Remote);
                         }
                     })
                 },
@@ -621,6 +639,15 @@ impl CommanderWindow {
                                     .collect(),
                                 is_move,
                             );
+                        }
+                    })
+                },
+                move_into: {
+                    let this = this.clone();
+                    Box::new(move |paths, folder| {
+                        if let Some(w) = this.borrow().as_ref() {
+                            let model = w.remote.model.clone();
+                            glib::spawn_future_local(async move { model.move_into(paths, folder).await });
                         }
                     })
                 },
@@ -948,10 +975,33 @@ impl CommanderWindow {
     /// queue and its overwrite question, like uploads and downloads.
     fn copy_local_entries(self: &Rc<Self>, entries: Vec<LocalEntry>, side: Side, is_move: bool) {
         let Some(target) = self.local_panel(side) else { return };
+        let folder = target.model.current();
+        self.plan_local(entries, &target, folder, Route::Local(side), is_move);
+    }
+
+    /// Rows of a local panel dropped on one of its folders move there. On one disk that is a
+    /// rename; a folder on another disk gets a verified copy, like a move between two panels.
+    fn move_within(self: &Rc<Self>, paths: Vec<String>, folder: String, side: Side) {
+        let Some(panel) = self.local_panel(side) else { return };
+        let entries = paths
+            .into_iter()
+            .map(|path| LocalEntry { is_directory: std::path::Path::new(&path).is_dir(), path })
+            .collect();
+        self.plan_local(entries, &panel, PathBuf::from(folder), Route::Within(side), true);
+    }
+
+    /// Checks local items against `folder` and proposes their transfer; errors show in `target`.
+    fn plan_local(
+        self: &Rc<Self>,
+        entries: Vec<LocalEntry>,
+        target: &LocalPanel,
+        folder: PathBuf,
+        route: Route,
+        is_move: bool,
+    ) {
         if entries.is_empty() {
             return;
         }
-        let folder = target.model.current();
         let mut items = Vec::new();
         let mut mismatched = Vec::new();
         let mut refused = Vec::new();
@@ -980,12 +1030,13 @@ impl CommanderWindow {
             });
         }
         if !refused.is_empty() {
-            Self::panel_error(&target, format!("Not copied: {}.", refused.join("; ")));
+            let what = if is_move { "Not moved" } else { "Not copied" };
+            Self::panel_error(target, format!("{what}: {}.", refused.join("; ")));
         }
         if items.is_empty() && mismatched.is_empty() {
             return;
         }
-        self.propose(TransferPlan { route: Route::Local(side), is_move, items, mismatched });
+        self.propose(TransferPlan { route, is_move, items, mismatched });
     }
 
     fn connect_to(self: &Rc<Self>, profile: SiteProfile, password: Option<String>) {

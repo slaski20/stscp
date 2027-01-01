@@ -15,6 +15,8 @@ struct RemotePanelView: View {
     let onPermissions: () -> Void
     let onOpenSiteManager: () -> Void
     let onDropUpload: ([LocalDragPayload.Entry]) -> Void
+    /// Paths of this panel dropped on one of its folders: moves them into that folder.
+    let onMoveInto: ([String], String) -> Void
     /// Explains a connection failure (the message shown in the placeholder).
     var onExplain: (String) -> Void = { _ in }
     /// Shows this Mac in this panel instead of a server (⌘⇧L).
@@ -23,6 +25,8 @@ struct RemotePanelView: View {
     @Binding var isEditingPath: Bool
 
     @State private var isDropTargeted = false
+    /// The folder row that rows dragged within this panel would move into.
+    @State private var dropRow: String?
 
     private let sizeFormatter = ByteCountFormatter()
 
@@ -33,6 +37,7 @@ struct RemotePanelView: View {
     var body: some View {
         DropTargetContainer(
             acceptedTypes: [NSPasteboard.PasteboardType(UTType.stscpLocalPayload.identifier), .fileURL],
+            rowDrop: rowDrop,
             onEntered: { isDropTargeted = true },
             onExited: { isDropTargeted = false },
             onPerform: { pasteboard in handleDrop(pasteboard) }
@@ -52,6 +57,28 @@ struct RemotePanelView: View {
             .onTapGesture { onActivate() }
             .onChange(of: model.selection) { _ in onActivate() }
         }
+    }
+
+    private var rowDrop: RowDrop {
+        RowDrop(
+            type: NSPasteboard.PasteboardType(UTType.stscpRemotePayload.identifier),
+            isOwnDrag: { InternalDrag.started(in: model) },
+            accepts: { !movedPaths(into: $0).isEmpty },
+            hover: { dropRow = $0 },
+            perform: { row in
+                guard let folder = model.visibleItems.first(where: { $0.id == row }) else { return }
+                onMoveInto(movedPaths(into: row), folder.path)
+            }
+        )
+    }
+
+    /// What the drag in progress would move into the folder row, empty when it cannot.
+    private func movedPaths(into row: String) -> [String] {
+        guard model.isConnected, let folder = model.visibleItems.first(where: { $0.id == row }), folder.isDirectory,
+              // While search results are shown, the first row is the way back, not a folder to move into.
+              !(folder.isParentNavigation && model.search != nil),
+              let payload = InternalDrag.remote, payload.connectionToken == model.connectionToken else { return [] }
+        return InternalDrag.movesInto(folder.path, paths: payload.entries.map(\.path))
     }
 
     private func handleDrop(_ pasteboard: NSPasteboard) -> Bool {
@@ -289,7 +316,9 @@ struct RemotePanelView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(isSelected ? Color.accentColor.opacity(0.25) : Color.clear)
+        .background(isSelected || dropRow == item.id ? Color.accentColor.opacity(0.25) : Color.clear)
+        .background { if item.isDirectory { DropRowMarker(id: item.id) } }
+        .overlay { if dropRow == item.id { Rectangle().strokeBorder(Color.accentColor, lineWidth: 2) } }
         .contentShape(Rectangle())
         .gesture(
             TapGesture(count: 2)
@@ -319,7 +348,7 @@ struct RemotePanelView: View {
         if item.isParentNavigation {
             content
         } else {
-            content.onDrag { InternalDrag.provider(for: dragPayload(for: item)) }
+            content.onDrag { InternalDrag.provider(for: dragPayload(for: item), from: model) }
         }
     }
 

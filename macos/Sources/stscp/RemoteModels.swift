@@ -565,6 +565,44 @@ final class RemotePanelModel: ObservableObject {
         }
     }
 
+    /// Moves items into another folder of the server (rows dropped on a folder) and logs them as
+    /// one Undo step. An item whose name is taken there stays where it is.
+    func moveItems(_ paths: [String], into folder: String) async {
+        guard isConnected, !paths.isEmpty else { return }
+        let session = self.session
+        let site = journal.site
+        let pairs = paths.map { (from: $0, to: RemotePath.join(folder, RemotePath.name($0))) }
+        let results: [String?]
+        do {
+            results = try await session.renameMany(pairs)
+        } catch {
+            guard session === self.session else { return }
+            // Some items may have moved before the connection failed.
+            await refresh()
+            self.error = RemoteOperationError(message: error.localizedDescription)
+            return
+        }
+        guard session === self.session else { return }
+        let target = folder == "/" ? folder : RemotePath.name(folder)
+        var moved: [(from: String, to: String)] = []
+        var errors: [String] = []
+        for (pair, reason) in zip(pairs, results) {
+            let name = RemotePath.name(pair.from)
+            if let reason {
+                errors.append(reason == SSHSession.nameTaken
+                    ? "\(name): \(target) already has an item with this name." : "\(name): \(reason)")
+            } else {
+                moved.append(pair)
+            }
+        }
+        let what = moved.count == 1 ? RemotePath.name(moved[0].from) : "\(moved.count) items"
+        record(site: site, "Move \(what) to \(target)", moved.map { .rename(from: $0.from, to: $0.to) })
+        await refresh()
+        if !errors.isEmpty {
+            self.error = RemoteOperationError(message: "Some items were not moved:\n" + errors.joined(separator: "\n"))
+        }
+    }
+
     /// Moves the selection to the server trash (items already in the trash are deleted for good).
     func deleteSelected() async {
         let targets = selectedItems

@@ -47,6 +47,9 @@ struct OperationJournal {
             operations.flatMap { operation -> [String] in
                 switch operation {
                 case .trash(let items): return items.map { "\($0.original) → server trash" }
+                // Dropped on another folder: say where it went.
+                case .rename(let from, let to) where RemotePath.parent(of: from) != RemotePath.parent(of: to):
+                    return ["\(from) → \(to)"]
                 case .rename(let from, let to): return ["\(from) → \((to as NSString).lastPathComponent)"]
                 case .createFolder(let path): return ["New folder \(path)"]
                 case .createFile(let path): return ["New file \(path)"]

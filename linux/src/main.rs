@@ -88,6 +88,11 @@ const CSS: &str = r#"
     background-color: alpha(@theme_selected_bg_color, 0.12);
     box-shadow: inset 0 0 0 2px @theme_selected_bg_color;
 }
+/* The folder that rows dragged within the panel would move into. */
+.stscp-panel columnview.data-table > listview > row.drop-into {
+    background-color: alpha(@theme_selected_bg_color, 0.25);
+    box-shadow: inset 0 0 0 2px @theme_selected_bg_color;
+}
 .stscp-panel image.accent { color: @theme_selected_bg_color; }
 .stscp-panel-header .heading { font-weight: 700; }
 entry.stscp-path { font-family: monospace; font-size: 0.92em; min-height: 26px; }

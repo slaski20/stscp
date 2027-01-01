@@ -917,6 +917,28 @@ struct ParallelTransferRegressionTests {
 @Suite
 @MainActor
 struct DragRegressionTests {
+    @Test func aDropOnAFolderMovesOnlyWhatCanMove() {
+        #expect(InternalDrag.movesInto("/w/docs", paths: ["/w/a", "/w/b"]) == ["/w/a", "/w/b"])
+        #expect(InternalDrag.movesInto("/", paths: ["/w/a"]) == ["/w/a"])
+        // Onto itself, into its own subfolder, or a folder that is part of the selection.
+        #expect(InternalDrag.movesInto("/w/docs", paths: ["/w/docs"]).isEmpty)
+        #expect(InternalDrag.movesInto("/w/docs/sub", paths: ["/w/docs"]).isEmpty)
+        #expect(InternalDrag.movesInto("/w/docs", paths: ["/w/a", "/w/docs"]).isEmpty)
+        // A name that only starts the same is another folder.
+        #expect(InternalDrag.movesInto("/w/docs", paths: ["/w/doc"]) == ["/w/doc"])
+        // Search results: already there, or inside another dragged folder.
+        #expect(InternalDrag.movesInto("/w/docs", paths: ["/w/docs/x", "/w/s", "/w/s/y"]) == ["/w/s"])
+        #expect(InternalDrag.movesInto("/", paths: ["/a"]).isEmpty)
+    }
+
+    @Test func aDragKnowsItsPanel() {
+        let (left, right) = (NSObject(), NSObject())
+        let payload = LocalDragPayload(entries: [.init(path: "/tmp/a", isDirectory: false)])
+        _ = InternalDrag.provider(for: payload, from: left)
+        #expect(InternalDrag.started(in: left))
+        #expect(!InternalDrag.started(in: right))
+    }
+
     @Test func dropReadsPayloadFromPasteboardOrDragInProgress() throws {
         let pasteboard = NSPasteboard(name: .init("stscp-test-\(UUID().uuidString)"))
         defer { pasteboard.releaseGlobally() }

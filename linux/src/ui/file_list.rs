@@ -55,6 +55,22 @@ pub struct FileList<T: Row> {
     /// Set by the sorter of the column GTK consults first; see `sort_order`.
     sort_probe: Rc<Cell<Option<SortKey>>>,
     drag_token: RefCell<Option<MakeDragToken<T>>>,
+    /// The token of the drag that started in this list, until it ends.
+    dragging: RefCell<Option<String>>,
+    row_drop: RefCell<Option<RowDrop<T>>>,
+    /// The first cell of every row widget, to find the row under the pointer.
+    cells: RefCell<Vec<glib::WeakRef<gtk::ListItem>>>,
+    /// The folder row lit up as the drop target.
+    highlighted: RefCell<Option<gtk::Widget>>,
+}
+
+type AcceptsDrop<T> = Box<dyn Fn(&T, &str) -> bool>;
+type PerformDrop<T> = Rc<dyn Fn(&T, &str)>;
+
+/// Rows of this list dropped on one of its own rows (a move into that folder).
+struct RowDrop<T> {
+    accepts: AcceptsDrop<T>,
+    perform: PerformDrop<T>,
 }
 
 impl<T: Row> FileList<T> {
@@ -86,6 +102,10 @@ impl<T: Row> FileList<T> {
             on_selection: RefCell::new(None),
             on_activate: RefCell::new(None),
             drag_token: RefCell::new(None),
+            dragging: RefCell::new(None),
+            row_drop: RefCell::new(None),
+            cells: RefCell::new(Vec::new()),
+            highlighted: RefCell::new(None),
             on_sort: RefCell::new(None),
             sort_probe: Rc::new(Cell::new(None)),
         });
@@ -162,6 +182,102 @@ impl<T: Row> FileList<T> {
         *self.drag_token.borrow_mut() = Some(Box::new(token));
     }
 
+    /// Lets rows of this list be dropped on its other rows. `accepts` gets the row under the
+    /// pointer and the drag token; `perform` runs for an accepted row once dropped.
+    pub fn set_row_drop(
+        self: &Rc<Self>,
+        accepts: impl Fn(&T, &str) -> bool + 'static,
+        perform: impl Fn(&T, &str) + 'static,
+    ) {
+        *self.row_drop.borrow_mut() = Some(RowDrop { accepts: Box::new(accepts), perform: Rc::new(perform) });
+        let target = gtk::DropTarget::new(DragToken::static_type(), gdk::DragAction::MOVE);
+        let hover = |list: Weak<Self>| {
+            move |target: &gtk::DropTarget, x: f64, y: f64| {
+                let Some(list) = list.upgrade() else { return gdk::DragAction::empty() };
+                let row = list.own_drag(target).and_then(|token| list.drop_row(&token, x, y));
+                let accepted = row.is_some();
+                list.highlight(row.map(|(widget, _)| widget));
+                if accepted {
+                    gdk::DragAction::MOVE
+                } else {
+                    gdk::DragAction::empty()
+                }
+            }
+        };
+        {
+            // Other drags must not be accepted here: this target would take their drop from the panel.
+            let weak = Rc::downgrade(self);
+            target.connect_accept(move |_, drop| weak.upgrade().is_some_and(|list| list.own_token(drop).is_some()));
+        }
+        target.connect_enter(hover(Rc::downgrade(self)));
+        target.connect_motion(hover(Rc::downgrade(self)));
+        {
+            let weak = Rc::downgrade(self);
+            target.connect_leave(move |_| {
+                if let Some(list) = weak.upgrade() {
+                    list.highlight(None);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            target.connect_drop(move |target, _, x, y| {
+                let Some(list) = weak.upgrade() else { return false };
+                list.highlight(None);
+                let Some(token) = list.own_drag(target) else { return false };
+                let Some((_, item)) = list.drop_row(&token, x, y) else { return false };
+                let perform = list.row_drop.borrow().as_ref().map(|d| d.perform.clone());
+                if let Some(perform) = perform {
+                    perform(&item, &token);
+                }
+                true
+            });
+        }
+        self.view.add_controller(target);
+    }
+
+    /// The token of the drag over `target` when it started in this list.
+    pub fn own_drag(&self, target: &gtk::DropTarget) -> Option<String> {
+        self.own_token(&target.current_drop()?)
+    }
+
+    fn own_token(&self, drop: &gdk::Drop) -> Option<String> {
+        let token = self.dragging.borrow().clone().filter(|token| crate::drag::is_current(token))?;
+        // A drag from another application carries no token.
+        drop.formats().contains_type(DragToken::static_type()).then_some(token)
+    }
+
+    /// The row at a point of the view, if the drag can be dropped on it.
+    fn drop_row(&self, token: &str, x: f64, y: f64) -> Option<(gtk::Widget, T)> {
+        let mut widget = self.view.pick(x, y, gtk::PickFlags::DEFAULT)?;
+        while widget.css_name() != "row" {
+            widget = widget.parent()?;
+        }
+        let position = self
+            .cells
+            .borrow()
+            .iter()
+            .filter_map(glib::WeakRef::upgrade)
+            .find(|item| item.child().is_some_and(|child| child.is_ancestor(&widget)))?
+            .position();
+        let item = self.items.borrow().get(position as usize).cloned()?;
+        let accepted = self.row_drop.borrow().as_ref().is_some_and(|d| (d.accepts)(&item, token));
+        accepted.then_some((widget, item))
+    }
+
+    fn highlight(&self, row: Option<gtk::Widget>) {
+        let previous = self.highlighted.replace(row.clone());
+        if previous == row {
+            return;
+        }
+        if let Some(previous) = previous {
+            previous.remove_css_class("drop-into");
+        }
+        if let Some(row) = row {
+            row.add_css_class("drop-into");
+        }
+    }
+
     fn selected_ids(&self) -> HashSet<String> {
         let items = self.items.borrow();
         (0..items.len() as u32)
@@ -220,6 +336,11 @@ impl<T: Row> FileList<T> {
             }
             cell.append(&label);
             list_item.set_child(Some(&cell));
+            if let (true, Some(list)) = (has_icon, weak.upgrade()) {
+                let mut cells = list.cells.borrow_mut();
+                cells.retain(|c| c.upgrade().is_some());
+                cells.push(list_item.downgrade());
+            }
             attach_row_controllers(&weak, &cell, list_item);
         });
         let (text, icon) = (column.text, column.icon);
@@ -282,7 +403,8 @@ fn attach_row_controllers<T: Row>(list: &Weak<FileList<T>>, cell: &gtk::Box, lis
     cell.add_controller(click);
 
     let drag = gtk::DragSource::new();
-    drag.set_actions(gdk::DragAction::COPY);
+    // Copy to the other panel, or move into a folder of this one.
+    drag.set_actions(gdk::DragAction::COPY | gdk::DragAction::MOVE);
     {
         let (list, item) = (list.clone(), list_item.downgrade());
         drag.connect_prepare(move |_, _, _| {
@@ -292,7 +414,17 @@ fn attach_row_controllers<T: Row>(list: &Weak<FileList<T>>, cell: &gtk::Box, lis
                 return None;
             }
             let token = list.drag_token.borrow().as_ref().and_then(|f| f(&row))?;
+            *list.dragging.borrow_mut() = Some(token.clone());
             Some(gdk::ContentProvider::for_value(&DragToken(token).to_value()))
+        });
+    }
+    {
+        let list = list.clone();
+        drag.connect_drag_end(move |_, _, _| {
+            if let Some(list) = list.upgrade() {
+                list.dragging.borrow_mut().take();
+                list.highlight(None);
+            }
         });
     }
     cell.add_controller(drag);

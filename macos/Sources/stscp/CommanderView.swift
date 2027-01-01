@@ -225,6 +225,7 @@ struct CommanderView: View {
                         downloadRemotePaths(payload.entries)
                         return true
                     },
+                    onMoveInto: { paths, folder in moveWithin(.local, paths, into: folder) },
                     otherIsLocal: rightIsLocal,
                     onDropLocal: rightIsLocal ? { (entries: [LocalDragPayload.Entry]) -> Bool in
                         copyLocalPaths(entries, into: .local, move: false)
@@ -243,6 +244,7 @@ struct CommanderView: View {
                         onTransfer: { items, move in copyLocalItems(items, into: .local, move: move) },
                         onPermissions: { showPermissions(.remote) },
                         onDropDownload: { _ in false },
+                        onMoveInto: { paths, folder in moveWithin(.remote, paths, into: folder) },
                         title: "This Mac",
                         otherIsLocal: true,
                         onDropLocal: { entries in
@@ -261,6 +263,7 @@ struct CommanderView: View {
                         onPermissions: { showPermissions(.remote) },
                         onOpenSiteManager: { showSiteManager = true },
                         onDropUpload: { entries in uploadLocalPaths(entries) },
+                        onMoveInto: { paths, folder in Task { await remotePanel.moveItems(paths, into: folder) } },
                         onExplain: { message in explain(title: "Connection failed", message: message, remote: true) },
                         onShowThisMac: { perform(.toggleRightPanel) },
                         isEditingPath: editingPathBinding(.remote)
@@ -767,8 +770,26 @@ struct CommanderView: View {
     /// Copies (or moves) local items into the folder of the local panel on `side`, through the
     /// queue and its overwrite question, like uploads and downloads.
     private func copyLocalPaths(_ entries: [LocalDragPayload.Entry], into side: PanelSide, move: Bool) {
-        guard let target = localModel(side), !entries.isEmpty else { return }
-        let folder = target.currentURL
+        guard let target = localModel(side) else { return }
+        planLocal(entries, on: target, folder: target.currentURL, route: .local(into: side), move: move)
+    }
+
+    /// Rows of a local panel dropped on one of its folders move there. On one disk that is a
+    /// rename; a folder on another disk gets a verified copy, like a move between two panels.
+    private func moveWithin(_ side: PanelSide, _ paths: [String], into folder: String) {
+        guard let panel = localModel(side) else { return }
+        let entries = paths.map { path -> LocalDragPayload.Entry in
+            var isDirectory: ObjCBool = false
+            FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+            return .init(path: path, isDirectory: isDirectory.boolValue)
+        }
+        planLocal(entries, on: panel, folder: URL(fileURLWithPath: folder), route: .within(side), move: true)
+    }
+
+    /// Checks local items against `folder` and proposes their transfer; errors show in `target`.
+    private func planLocal(_ entries: [LocalDragPayload.Entry], on target: LocalPanelModel, folder: URL,
+                           route: TransferPlan.Route, move: Bool) {
+        guard !entries.isEmpty else { return }
         var items: [PlannedTransfer] = []
         var mismatched: [String] = []
         var refused: [String] = []
@@ -789,10 +810,10 @@ struct CommanderView: View {
                                          isDirectory: entry.isDirectory, remoteSize: nil, exists: exists, source: source))
         }
         if !refused.isEmpty {
-            target.error = LocalOperationError(message: "Not copied: " + refused.joined(separator: "; ") + ".")
+            target.error = LocalOperationError(message: (move ? "Not moved: " : "Not copied: ") + refused.joined(separator: "; ") + ".")
         }
         guard !items.isEmpty || !mismatched.isEmpty else { return }
-        propose(TransferPlan(route: .local(into: side), move: move, items: items, mismatched: mismatched))
+        propose(TransferPlan(route: route, move: move, items: items, mismatched: mismatched))
     }
 
     // MARK: - Versions, Copy to Another Server, Send to Servers
@@ -1491,7 +1512,7 @@ struct CommanderView: View {
     private func start(_ plan: TransferPlan, includingExisting: Bool) {
         let session: SSHSession
         switch plan.route {
-        case .local(let side):
+        case .local(let side), .within(let side):
             startLocal(plan, into: side, includingExisting: includingExisting)
             return
         case .upload(let planSession), .download(let planSession):
@@ -1506,7 +1527,7 @@ struct CommanderView: View {
         }
         for item in plan.items where includingExisting || !item.exists {
             switch plan.route {
-            case .local:
+            case .local, .within:
                 break
             case .upload:
                 transferQueue.enqueueUpload(
@@ -1542,7 +1563,9 @@ struct CommanderView: View {
     /// Local copies between the two panels; the right panel may have gone back to a server
     /// while the question was open.
     private func startLocal(_ plan: TransferPlan, into side: PanelSide, includingExisting: Bool) {
-        guard localModel(side) != nil, localModel(side.other) != nil else {
+        let within: Bool
+        if case .within = plan.route { within = true } else { within = false }
+        guard localModel(side) != nil, within || localModel(side.other) != nil else {
             if !plan.items.isEmpty {
                 remotePanel.error = RemoteOperationError(message: "The right panel no longer shows this Mac. Nothing was copied.")
             }
@@ -1552,6 +1575,11 @@ struct CommanderView: View {
             guard let from = item.source else { continue }
             transferQueue.enqueueLocalCopy(from: from, to: item.localURL, isDirectory: item.isDirectory,
                                            moveSource: plan.move) {
+                if within {
+                    // The other local panel may show the folder the items went to.
+                    scheduleReload(local: true, remote: rightIsLocal)
+                    return
+                }
                 // The right panel counts as "remote" here; the left one as "local".
                 let right = side == .remote
                 scheduleReload(local: right ? plan.move : true, remote: right ? true : plan.move)
@@ -1565,7 +1593,7 @@ struct CommanderView: View {
         switch plan.route {
         case .upload: remotePanel.error = RemoteOperationError(message: message)
         case .download: localPanel.error = LocalOperationError(message: message)
-        case .local(let side): (localModel(side) ?? localPanel).error = LocalOperationError(message: message)
+        case .local(let side), .within(let side): (localModel(side) ?? localPanel).error = LocalOperationError(message: message)
         }
     }
 
@@ -1602,8 +1630,11 @@ struct CommanderView: View {
         if plan.move {
             lines.append("Moved sources are removed only after their copy is verified; skipped items stay where they are.")
         }
-        if case .local = plan.route, plan.move {
-            lines.append("Moved items go to the Trash after they are copied.")
+        switch plan.route {
+        case .local, .within:
+            if plan.move { lines.append("Moved items go to the Trash after they are copied.") }
+        case .upload, .download:
+            break
         }
         return lines.joined(separator: "\n\n")
     }
@@ -2032,6 +2063,8 @@ private struct TransferPlan: Identifiable {
         case upload(SSHSession)
         case download(SSHSession)
         case local(into: PanelSide)
+        /// Moves within the local panel on this side, into one of its folders.
+        case within(PanelSide)
     }
 
     let id = UUID()

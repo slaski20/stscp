@@ -56,6 +56,8 @@ pub struct PanelHooks<T> {
     pub activate: Box<dyn Fn()>,
     /// Items to transfer to the other panel; `true` moves instead of copying.
     pub transfer: Box<dyn Fn(Vec<T>, bool)>,
+    /// Paths of this panel dropped on one of its folders: moves them into that folder.
+    pub move_into: Box<dyn Fn(Vec<String>, String)>,
 }
 
 fn header_row(icon: &str, title: &str) -> (gtk::Box, gtk::Image) {
@@ -117,15 +119,34 @@ fn track_activation(panel: &gtk::Box, activate: Rc<dyn Fn()>) {
     panel.add_controller(focus);
 }
 
-/// Highlights the panel while something is dragged over it.
-fn drop_target(panel: &gtk::Box, types: &[glib::Type], on_drop: impl Fn(&glib::Value) -> bool + 'static) {
+/// Highlights the panel while something is dragged over it. The panel's own rows are left to
+/// its list, which moves them into the folder row they are dropped on.
+fn drop_target<T: Row>(
+    panel: &gtk::Box,
+    list: &Rc<FileList<T>>,
+    types: &[glib::Type],
+    on_drop: impl Fn(&glib::Value) -> bool + 'static,
+) {
     let target = gtk::DropTarget::new(glib::Type::INVALID, gdk::DragAction::COPY);
     target.set_types(types);
     {
-        let panel = panel.clone();
-        target.connect_enter(move |_, _, _| {
+        let (panel, list) = (panel.clone(), Rc::downgrade(list));
+        target.connect_enter(move |target, _, _| {
+            if list.upgrade().is_some_and(|list| list.own_drag(target).is_some()) {
+                return gdk::DragAction::empty();
+            }
             panel.add_css_class("drop-target");
             gdk::DragAction::COPY
+        });
+    }
+    {
+        let list = Rc::downgrade(list);
+        target.connect_motion(move |target, _, _| {
+            if list.upgrade().is_some_and(|list| list.own_drag(target).is_some()) {
+                gdk::DragAction::empty()
+            } else {
+                gdk::DragAction::COPY
+            }
         });
     }
     {
@@ -133,10 +154,11 @@ fn drop_target(panel: &gtk::Box, types: &[glib::Type], on_drop: impl Fn(&glib::V
         target.connect_leave(move |_| panel.remove_css_class("drop-target"));
     }
     {
-        let panel = panel.clone();
-        target.connect_drop(move |_, value, _, _| {
+        let (panel, list) = (panel.clone(), Rc::downgrade(list));
+        target.connect_drop(move |target, value, _, _| {
             panel.remove_css_class("drop-target");
-            on_drop(value)
+            let own = list.upgrade().is_some_and(|list| list.own_drag(target).is_some());
+            !own && on_drop(value)
         });
     }
     panel.add_controller(target);
@@ -360,8 +382,20 @@ impl LocalPanel {
             });
         }
         {
+            let moved = |item: &LocalFileItem, token: &str| -> Vec<String> {
+                let Some(entries) = drag::local_payload(token).filter(|_| item.is_directory) else { return Vec::new() };
+                let paths: Vec<String> = entries.into_iter().map(|e| e.path).collect();
+                drag::moves_into(&paths, &item.path.to_string_lossy())
+            };
+            let hooks = hooks.clone();
+            panel.list.set_row_drop(
+                move |item, token| !moved(item, token).is_empty(),
+                move |item, token| (hooks.move_into)(moved(item, token), item.path.to_string_lossy().into_owned()),
+            );
+        }
+        {
             let weak = Rc::downgrade(&panel);
-            drop_target(&panel.widget, &[DragToken::static_type()], move |value| {
+            drop_target(&panel.widget, &panel.list, &[DragToken::static_type()], move |value| {
                 let Ok(token) = value.get::<DragToken>() else { return false };
                 if let Some(entries) = drag::local_payload(&token.0) {
                     let Some(panel) = weak.upgrade() else { return false };
@@ -839,7 +873,26 @@ impl RemotePanel {
         }
         {
             let model = panel.model.clone();
-            drop_target(&panel.widget, &[DragToken::static_type(), gdk::FileList::static_type()], move |value| {
+            let moved = move |item: &RemoteFileItem, token: &str| -> Vec<String> {
+                // While search results are shown, ".." is the way back, not a folder to move into.
+                if !item.is_directory || (item.is_parent && model.is_showing_search()) {
+                    return Vec::new();
+                }
+                let payload = drag::remote_payload(token)
+                    .filter(|p| p.window_id == window_id && p.connection_token == model.connection_token());
+                let Some(payload) = payload.filter(|_| model.is_connected()) else { return Vec::new() };
+                let paths: Vec<String> = payload.entries.into_iter().map(|e| e.path).collect();
+                drag::moves_into(&paths, &item.path)
+            };
+            let (accepts, hooks) = (moved.clone(), hooks.clone());
+            panel.list.set_row_drop(
+                move |item, token| !accepts(item, token).is_empty(),
+                move |item, token| (hooks.move_into)(moved(item, token), item.path.clone()),
+            );
+        }
+        {
+            let model = panel.model.clone();
+            drop_target(&panel.widget, &panel.list, &[DragToken::static_type(), gdk::FileList::static_type()], move |value| {
                 if !model.is_connected() {
                     return false;
                 }

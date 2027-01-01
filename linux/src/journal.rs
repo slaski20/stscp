@@ -58,6 +58,10 @@ impl JournalEntry {
                 Operation::Trash(items) => {
                     lines.extend(items.iter().map(|i| format!("{} → server trash", i.original)));
                 }
+                // Dropped on another folder: say where it went.
+                Operation::Rename { from, to } if remote_path::parent(from) != remote_path::parent(to) => {
+                    lines.push(format!("{from} → {to}"));
+                }
                 Operation::Rename { from, to } => lines.push(format!("{from} → {}", remote_path::name(to))),
                 Operation::CreateFolder(path) => lines.push(format!("New folder {path}")),
                 Operation::CreateFile(path) => lines.push(format!("New file {path}")),

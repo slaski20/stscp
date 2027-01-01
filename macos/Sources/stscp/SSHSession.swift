@@ -572,7 +572,7 @@ actor SSHSession {
             results += lines.map { line -> String? in
                 switch line {
                 case "o": return nil
-                case "e": return "An item with the new name already exists."
+                case "e": return Self.nameTaken
                 case "m": return "The item no longer exists."
                 default: return reason.isEmpty ? "Cannot rename the item." : reason
                 }
@@ -693,6 +693,9 @@ actor SSHSession {
         }
         return Self.parseTree(result.stdout, limit: limit)
     }
+
+    /// The reason `renameMany` gives for a name that is taken.
+    static let nameTaken = "An item with the new name already exists."
 
     /// Pairs of `from to`. Prints `o` (renamed), `e` (the new name is taken by another item), `m`
     /// (the item is gone) or `f` (failed) per pair. `-ef` lets a case-only rename through on

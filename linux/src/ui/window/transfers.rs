@@ -265,7 +265,7 @@ impl CommanderWindow {
         }
         if plan.is_move {
             lines.push("Moved sources are removed only after their copy is verified; skipped items stay where they are.".into());
-            if matches!(plan.route, Route::Local(_)) {
+            if matches!(plan.route, Route::Local(_) | Route::Within(_)) {
                 lines.push("Moved items go to the Trash after they are copied.".into());
             }
         }
@@ -274,7 +274,7 @@ impl CommanderWindow {
 
     pub(super) fn start(self: &Rc<Self>, plan: &TransferPlan, including_existing: bool) {
         let session = match &plan.route {
-            Route::Local(side) => {
+            Route::Local(side) | Route::Within(side) => {
                 self.start_local(plan, *side, including_existing);
                 return;
             }
@@ -292,7 +292,7 @@ impl CommanderWindow {
             let weak = Rc::downgrade(self);
             let is_move = plan.is_move;
             match plan.route {
-                Route::Local(_) => {}
+                Route::Local(_) | Route::Within(_) => {}
                 Route::Upload(_) => {
                     self.queue.enqueue_upload(
                         session.clone(),
@@ -328,22 +328,24 @@ impl CommanderWindow {
         }
     }
 
-    /// Local copies between the two panels; the right panel may have gone back to a server
+    /// Local copies between the two panels, or moves within one; the right panel may have gone back to a server
     /// while the question was open.
     pub(super) fn start_local(self: &Rc<Self>, plan: &TransferPlan, side: Side, including_existing: bool) {
-        let (Some(_), Some(_)) = (self.local_panel(side), self.local_panel(side.other())) else {
+        let within = matches!(plan.route, Route::Within(_));
+        if self.local_panel(side).is_none() || !(within || self.local_panel(side.other()).is_some()) {
             if !plan.items.is_empty() {
                 self.remote_error("The right panel no longer shows this computer. Nothing was copied.".into());
             }
             return;
-        };
+        }
         for item in plan.items.iter().filter(|i| including_existing || !i.exists) {
             let Some(source) = item.source.clone() else { continue };
             let (weak, is_move) = (Rc::downgrade(self), plan.is_move);
             self.queue.enqueue_local_copy(source, item.local_path.clone(), item.is_directory, is_move, Vec::new(), move || {
                 let Some(w) = weak.upgrade() else { return };
-                // The panel copied into, and the source panel after a move.
-                let (right, left) = if side == Side::Remote { (true, is_move) } else { (is_move, true) };
+                // The panel copied into, and the source panel after a move. After a move within a
+                // panel the other one may show the folder the items went to.
+                let (right, left) = if within { (true, true) } else if side == Side::Remote { (true, is_move) } else { (is_move, true) };
                 w.reload_after_transfer(PanelReloads { remote: false, left, right });
             });
         }
@@ -389,7 +391,7 @@ impl CommanderWindow {
         match &plan.route {
             Route::Upload(_) => self.remote_error(message),
             Route::Download(_) => self.local_error(message),
-            Route::Local(side) => match self.local_panel(*side) {
+            Route::Local(side) | Route::Within(side) => match self.local_panel(*side) {
                 Some(panel) => Self::panel_error(&panel, message),
                 None => self.local_error(message),
             },

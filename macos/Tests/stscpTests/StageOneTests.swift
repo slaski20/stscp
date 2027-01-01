@@ -231,6 +231,37 @@ struct BatchRenameTests {
 @Suite(.timeLimit(.minutes(1)))
 @MainActor
 struct BatchRenameModelTests {
+    @Test func movingIntoAFolderKeepsTakenNamesAndIsOneUndoStep() async throws {
+        let fm = FileManager.default
+        let root = try temporaryFolder("stscp-model-move")
+        defer { try? fm.removeItem(at: root) }
+        let work = root.appendingPathComponent("work")
+        let path = { (name: String) in work.appendingPathComponent(name).path }
+        try fm.createDirectory(atPath: path("my docs"), withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: path("sub"), withIntermediateDirectories: true)
+        for (name, text) in [("it's a.txt", "A"), ("b.txt", "B"), ("sub/x", "X"), ("my docs/b.txt", "old")] {
+            try text.write(toFile: path(name), atomically: true, encoding: .utf8)
+        }
+        let read = { (name: String) in try? String(contentsOfFile: path(name), encoding: .utf8) }
+        let model = RemotePanelModel(makeSession: { localShell(home: root) })
+        await model.connect(to: testProfile())
+        await model.navigate(to: work.path)
+        await model.moveItems([path("it's a.txt"), path("b.txt"), path("sub")], into: path("my docs"))
+        #expect(model.error?.message.contains("b.txt: my docs already has") == true)
+        model.error = nil
+        #expect(read("my docs/it's a.txt") == "A")
+        #expect(read("my docs/sub/x") == "X")
+        #expect(read("my docs/b.txt") == "old")
+        #expect(read("b.txt") == "B")
+        #expect(model.journal.last?.title == "Move 2 items to my docs")
+        #expect(model.journal.last?.details.first?.hasSuffix("/work/my docs/it's a.txt") == true)
+        await model.undoLast()
+        #expect(model.error == nil)
+        #expect(read("it's a.txt") == "A")
+        #expect(read("sub/x") == "X")
+        #expect(model.journal.last == nil)
+    }
+
     @Test func swapOnTheServerIsOneUndoStep() async throws {
         let fm = FileManager.default
         let root = try temporaryFolder("stscp-model-rename")

@@ -124,6 +124,9 @@ pub enum ItemKind {
 /// The reason `change_modes` gives for an item that no longer exists.
 pub const ITEM_GONE: &str = "The item no longer exists.";
 
+/// The reason `rename_many` gives for a name that is taken.
+pub const NAME_TAKEN: &str = "An item with the new name already exists.";
+
 /// Pairs of `from to`. Prints `o` (renamed), `e` (the new name is taken by another item), `m`
 /// (the item is gone) or `f` (failed) per pair. `-ef` lets a case-only rename through on
 /// case-insensitive disks, where the "existing" target is the item itself.
@@ -589,7 +592,7 @@ impl SshSession {
             let reason = result.stderr.trim().to_string();
             results.extend(lines.into_iter().map(|line| match line {
                 "o" => Ok(()),
-                "e" => Err("An item with the new name already exists.".to_string()),
+                "e" => Err(NAME_TAKEN.to_string()),
                 "m" => Err("The item no longer exists.".to_string()),
                 _ if reason.is_empty() => Err("Cannot rename the item.".to_string()),
                 _ => Err(reason.clone()),
